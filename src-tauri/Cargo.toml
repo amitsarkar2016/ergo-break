@@ -1,6 +1,6 @@
 [package]
 name = "ergo-break"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ergonomic eye-blink, posture, hydration, and time-capped DND reminder app"
 authors = ["Amit Sarkar"]
 edition = "2024"
