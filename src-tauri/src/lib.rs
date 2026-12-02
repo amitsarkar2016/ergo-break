@@ -1,21 +1,29 @@
 mod engine;
+mod history;
 mod idle;
+mod sensors;
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::Local;
-use engine::{AppConfig, DndState, Engine, EngineSnapshot, PopupAction, PopupStyle, ReminderKind};
+use chrono::{Local, Timelike};
+use engine::{
+    AppConfig, DailyStats, DndState, Engine, EngineSnapshot, PopupAction, PopupStyle, ReminderKind,
+};
+use history::{DailyRecord, HistoryStore};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct AppRuntime {
     engine: Mutex<Engine>,
+    history: Mutex<HistoryStore>,
     state_path: PathBuf,
+    history_path: PathBuf,
 }
 
 fn today_string() -> String {
@@ -49,6 +57,14 @@ fn save_snapshot(state_path: &PathBuf, snapshot: &EngineSnapshot) {
     }
 }
 
+fn record_history_stats(runtime: &AppRuntime, stats: &DailyStats, flush_to_disk: bool) {
+    let mut history = runtime.history.lock().unwrap();
+    history.upsert_day(stats);
+    if flush_to_disk {
+        let _ = history.save(&runtime.history_path);
+    }
+}
+
 fn format_short_time(seconds: u32) -> String {
     let mins = seconds / 60;
     let secs = seconds % 60;
@@ -70,8 +86,17 @@ fn update_tray_tooltip(app: &AppHandle, snapshot: &EngineSnapshot) {
                     format_short_time(active.remaining_seconds)
                 )
             }
+        } else if let Some(warning) = &snapshot.pending_warning {
+            let label = match warning.kind {
+                ReminderKind::Blink => "Eye break",
+                ReminderKind::Posture => "Posture break",
+                ReminderKind::Water => "Hydration break",
+            };
+            format!("ErgoBreak — {} in {}s", label, warning.seconds_until_break)
         } else if snapshot.config.paused {
             "ErgoBreak — Paused".to_string()
+        } else if snapshot.work_hours.outside_work_hours {
+            "ErgoBreak — Outside work hours (paused)".to_string()
         } else if snapshot.idle.is_idle {
             "ErgoBreak — Idle (timers paused)".to_string()
         } else if snapshot.dnd.active {
@@ -217,6 +242,7 @@ fn complete_break(app: AppHandle, runtime: State<AppRuntime>) -> EngineSnapshot 
         (action, engine.snapshot(now_unix()))
     };
     apply_popup_action(&app, action);
+    record_history_stats(&runtime, &snapshot.stats, true);
     save_snapshot(&runtime.state_path, &snapshot);
     emit_and_sync(&app, &snapshot);
     snapshot
@@ -230,6 +256,7 @@ fn skip_break(app: AppHandle, runtime: State<AppRuntime>) -> EngineSnapshot {
         (action, engine.snapshot(now_unix()))
     };
     apply_popup_action(&app, action);
+    record_history_stats(&runtime, &snapshot.stats, true);
     save_snapshot(&runtime.state_path, &snapshot);
     emit_and_sync(&app, &snapshot);
     snapshot
@@ -249,15 +276,46 @@ fn snooze_break(app: AppHandle, runtime: State<AppRuntime>) -> EngineSnapshot {
 }
 
 #[tauri::command]
+fn delay_warning(
+    app: AppHandle,
+    runtime: State<AppRuntime>,
+    minutes: Option<u32>,
+) -> EngineSnapshot {
+    let (action, snapshot) = {
+        let mut engine = runtime.engine.lock().unwrap();
+        let action = engine.delay_warning(minutes);
+        (action, engine.snapshot(now_unix()))
+    };
+    apply_popup_action(&app, action);
+    save_snapshot(&runtime.state_path, &snapshot);
+    emit_and_sync(&app, &snapshot);
+    snapshot
+}
+
+#[tauri::command]
 fn log_water(app: AppHandle, runtime: State<AppRuntime>) -> EngineSnapshot {
     let snapshot = {
         let mut engine = runtime.engine.lock().unwrap();
         engine.log_water_glass(&today_string());
         engine.snapshot(now_unix())
     };
+    record_history_stats(&runtime, &snapshot.stats, true);
     save_snapshot(&runtime.state_path, &snapshot);
     emit_and_sync(&app, &snapshot);
     snapshot
+}
+
+#[tauri::command]
+fn get_history(runtime: State<AppRuntime>, days: Option<usize>) -> Vec<DailyRecord> {
+    let stats = {
+        let mut engine = runtime.engine.lock().unwrap();
+        engine.roll_day_if_needed(&today_string());
+        engine.stats.clone()
+    };
+    let limit = days.unwrap_or(7).clamp(1, 30);
+    let mut history = runtime.history.lock().unwrap();
+    history.upsert_day(&stats);
+    history.recent_days(limit)
 }
 
 #[tauri::command]
@@ -294,6 +352,48 @@ fn hide_popup_window(app: AppHandle) {
     apply_popup_action(&app, PopupAction::Hide);
 }
 
+fn handle_global_shortcut(app: &AppHandle, shortcut: &Shortcut) {
+    let dnd_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyD);
+    let water_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyW);
+    let runtime = app.state::<AppRuntime>();
+
+    if shortcut == &dnd_shortcut {
+        let (action, snapshot) = {
+            let mut eng = runtime.engine.lock().unwrap();
+            let action = if eng.dnd.active {
+                eng.stop_dnd()
+            } else {
+                let mins = eng.config.dnd.default_duration_minutes;
+                let (_, act) = eng.start_dnd(mins, Some("Global shortcut (Ctrl+Alt+D)".to_string()));
+                act
+            };
+            (action, eng.snapshot(now_unix()))
+        };
+        apply_popup_action(app, action);
+        save_snapshot(&runtime.state_path, &snapshot);
+        emit_and_sync(app, &snapshot);
+    } else if shortcut == &water_shortcut {
+        let snapshot = {
+            let mut eng = runtime.engine.lock().unwrap();
+            eng.log_water_glass(&today_string());
+            eng.snapshot(now_unix())
+        };
+        record_history_stats(&runtime, &snapshot.stats, true);
+        save_snapshot(&runtime.state_path, &snapshot);
+        emit_and_sync(app, &snapshot);
+    }
+}
+
+fn register_global_shortcuts(app: &AppHandle) {
+    let dnd_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyD);
+    let water_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyW);
+    for (label, shortcut) in [("Ctrl+Alt+D", dnd_shortcut), ("Ctrl+Alt+W", water_shortcut)] {
+        if let Err(err) = app.global_shortcut().register(shortcut) {
+            eprintln!("[ergobreak] failed to register global shortcut {label}: {err}");
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -305,14 +405,27 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        handle_global_shortcut(app, shortcut);
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("ergobreak"));
             let state_path = data_dir.join("ergobreak_state.json");
+            let history_path = data_dir.join("ergobreak_history.json");
             let engine = load_engine(&state_path);
             let initial_snapshot = engine.snapshot(now_unix());
+            let mut history = HistoryStore::load(&history_path);
+            history.upsert_day(&initial_snapshot.stats);
+            let _ = history.save(&history_path);
             let start_hidden = initial_snapshot.config.start_minimized
                 || std::env::args().any(|arg| arg == "--minimized");
 
@@ -320,8 +433,12 @@ pub fn run() {
 
             app.manage(AppRuntime {
                 engine: Mutex::new(engine),
+                history: Mutex::new(history),
                 state_path: state_path.clone(),
+                history_path: history_path.clone(),
             });
+
+            register_global_shortcuts(app.handle());
 
             if !start_hidden {
                 show_main_window(app.handle());
@@ -438,18 +555,38 @@ pub fn run() {
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
                     let idle_secs = idle::system_idle_seconds();
+                    let is_fullscreen = sensors::is_fullscreen_or_presenting();
+                    let now_local = Local::now();
+                    let today = now_local.format("%Y-%m-%d").to_string();
+                    let local_hour = now_local.hour();
+                    let local_minute = now_local.minute();
                     let runtime = handle.state::<AppRuntime>();
-                    let (action, snapshot) = {
+                    let (prev_day_stats, action, snapshot) = {
                         let mut eng = runtime.engine.lock().unwrap();
-                        let action = eng.tick_one_second_with_idle(&today_string(), idle_secs);
-                        (action, eng.snapshot(now_unix()))
+                        let prev = if eng.stats.date != today {
+                            Some(eng.stats.clone())
+                        } else {
+                            None
+                        };
+                        let action = eng.tick_one_second_with_context(
+                            &today,
+                            idle_secs,
+                            local_hour,
+                            local_minute,
+                            is_fullscreen,
+                        );
+                        (prev, action, eng.snapshot(now_unix()))
                     };
+                    if let Some(prev) = prev_day_stats {
+                        record_history_stats(&runtime, &prev, true);
+                    }
                     apply_popup_action(&handle, action);
                     emit_and_sync(&handle, &snapshot);
 
                     save_counter += 1;
                     if save_counter >= 5 {
                         save_counter = 0;
+                        record_history_stats(&runtime, &snapshot.stats, true);
                         save_snapshot(&runtime.state_path, &snapshot);
                     }
                 }
@@ -464,12 +601,17 @@ pub fn run() {
                 let runtime = app_handle.state::<AppRuntime>();
                 let snapshot = if window.label() == "popup" {
                     let mut eng = runtime.engine.lock().unwrap();
-                    let _ = eng.skip_active_break();
+                    if eng.active_break.is_some() {
+                        let _ = eng.skip_active_break();
+                    } else if eng.pending_warning.is_some() {
+                        let _ = eng.delay_warning(None);
+                    }
                     eng.snapshot(now_unix())
                 } else {
                     let eng = runtime.engine.lock().unwrap();
                     eng.snapshot(now_unix())
                 };
+                record_history_stats(&runtime, &snapshot.stats, true);
                 save_snapshot(&runtime.state_path, &snapshot);
                 emit_and_sync(app_handle, &snapshot);
                 let _ = window.hide();
@@ -483,7 +625,9 @@ pub fn run() {
             complete_break,
             skip_break,
             snooze_break,
+            delay_warning,
             log_water,
+            get_history,
             trigger_test_break,
             toggle_pause,
             hide_popup_window,
@@ -498,6 +642,7 @@ pub fn run() {
                 let eng = runtime.engine.lock().unwrap();
                 eng.snapshot(now_unix())
             };
+            record_history_stats(&runtime, &snapshot.stats, true);
             save_snapshot(&runtime.state_path, &snapshot);
         }
     });

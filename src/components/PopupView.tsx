@@ -1,13 +1,19 @@
-import { useEffect, useRef } from "react";
-import { completeBreak, skipBreak, snoozeBreak } from "../lib/bridge";
-import { playGentleChime } from "../lib/sound";
-import { formatMmSs, type EngineSnapshot } from "../types";
+import { useEffect, useRef, useState } from "react";
+import {
+  completeBreak,
+  delayWarning,
+  skipBreak,
+  snoozeBreak,
+} from "../lib/bridge";
+import { getActiveStepIndex, selectExercise } from "../lib/exercises";
+import { playGentleChime, playPreBreakTick } from "../lib/sound";
+import { formatMmSs, type EngineSnapshot, type ReminderKind } from "../types";
 
 interface PopupViewProps {
   snapshot: EngineSnapshot | null;
 }
 
-const CATEGORY_LABEL: Record<"blink" | "posture" | "water", string> = {
+const CATEGORY_LABEL: Record<ReminderKind, string> = {
   blink: "Eye Break",
   posture: "Posture Break",
   water: "Hydration",
@@ -15,35 +21,128 @@ const CATEGORY_LABEL: Record<"blink" | "posture" | "water", string> = {
 
 export function PopupView({ snapshot }: PopupViewProps) {
   const active = snapshot?.activeBreak ?? null;
+  const pending = snapshot?.pendingWarning ?? null;
   const snoozeMinutes = snapshot?.config.snoozeMinutes ?? 5;
+  const soundVolume = snapshot?.config.soundVolume ?? 0.7;
+  const warningTotalSeconds = snapshot?.config.preBreakWarningSeconds ?? 10;
+
   const lastSoundKeyRef = useRef<string>("");
+  const lastWarningKeyRef = useRef<string>("");
+  const [manualStepIdx, setManualStepIdx] = useState<number | null>(null);
+
+  const activeBreakKey = active
+    ? `${active.kind}-${active.totalSeconds}-${active.title}`
+    : "";
+
+  useEffect(() => {
+    setManualStepIdx(null);
+  }, [activeBreakKey]);
 
   useEffect(() => {
     if (!active) {
       lastSoundKeyRef.current = "";
       return;
     }
-    const key = `${active.kind}-${active.totalSeconds}-${active.title}`;
-    if (active.soundEnabled && lastSoundKeyRef.current !== key) {
-      lastSoundKeyRef.current = key;
-      playGentleChime();
+    if (active.soundEnabled && lastSoundKeyRef.current !== activeBreakKey) {
+      lastSoundKeyRef.current = activeBreakKey;
+      playGentleChime(soundVolume);
     }
-  }, [active]);
+  }, [active, activeBreakKey, soundVolume]);
+
+  useEffect(() => {
+    if (active || !pending) {
+      lastWarningKeyRef.current = "";
+      return;
+    }
+    const warnKey = `${pending.kind}-${warningTotalSeconds}`;
+    const soundEnabled = snapshot?.config[pending.kind].soundEnabled ?? true;
+    if (soundEnabled && lastWarningKeyRef.current !== warnKey) {
+      lastWarningKeyRef.current = warnKey;
+      playPreBreakTick(soundVolume);
+    }
+  }, [active, pending, snapshot, soundVolume, warningTotalSeconds]);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (!active) return;
-      if (e.key === "Enter") {
+      if (active) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void completeBreak();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          void snoozeBreak();
+        }
+        return;
+      }
+      if (pending && e.key === "Escape") {
         e.preventDefault();
-        void completeBreak();
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        void snoozeBreak();
+        void delayWarning(2);
       }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [active]);
+  }, [active, pending]);
+
+  if (!active && pending) {
+    const total = Math.max(1, warningTotalSeconds, pending.secondsUntilBreak);
+    const progress = Math.max(
+      0,
+      Math.min(1, pending.secondsUntilBreak / total),
+    );
+    const radius = 24;
+    const circumference = 2 * Math.PI * radius;
+    const strokeDashoffset = circumference * (1 - progress);
+
+    return (
+      <div className="popup-root popup-corner">
+        <div className="popup-card">
+          <div className="popup-top">
+            <span className="popup-kicker">
+              Heads Up • {CATEGORY_LABEL[pending.kind]}
+            </span>
+          </div>
+
+          <div className="popup-body">
+            <div className="popup-ring-wrap">
+              <svg
+                className="popup-ring"
+                width={60}
+                height={60}
+                viewBox="0 0 60 60"
+              >
+                <circle className="popup-ring-track" cx={30} cy={30} r={radius} />
+                <circle
+                  className="popup-ring-fill"
+                  cx={30}
+                  cy={30}
+                  r={radius}
+                  strokeDasharray={circumference}
+                  strokeDashoffset={strokeDashoffset}
+                />
+              </svg>
+              <span className="popup-timer">{pending.secondsUntilBreak}s</span>
+            </div>
+
+            <div className="popup-copy">
+              <h2>
+                {CATEGORY_LABEL[pending.kind]} in {pending.secondsUntilBreak}s
+              </h2>
+              <p>Finish your current line, or delay by 2 minutes.</p>
+            </div>
+          </div>
+
+          <div className="popup-actions">
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => void delayWarning(2)}
+            >
+              Delay 2m
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!active) {
     return null;
@@ -59,12 +158,33 @@ export function PopupView({ snapshot }: PopupViewProps) {
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference * (1 - progress);
 
+  const exerciseSeed =
+    active.kind === "blink"
+      ? (snapshot?.stats.blinksCompleted ?? 0)
+      : active.kind === "posture"
+        ? (snapshot?.stats.postureCompleted ?? 0)
+        : 0;
+  const exercise = selectExercise(active.kind, exerciseSeed);
+  const autoStepIdx = exercise
+    ? getActiveStepIndex(
+        exercise.steps,
+        active.remainingSeconds,
+        active.totalSeconds,
+      )
+    : 0;
+  const stepIdx =
+    manualStepIdx !== null && exercise
+      ? Math.min(exercise.steps.length - 1, manualStepIdx)
+      : autoStepIdx;
+  const currentStep = exercise ? exercise.steps[stepIdx] : null;
+
   return (
     <div className={`popup-root ${isCorner ? "popup-corner" : "popup-overlay"}`}>
       <div className={`popup-card ${active.awaitingAck ? "is-awaiting" : ""}`}>
         <div className="popup-top">
           <span className="popup-kicker">
             {CATEGORY_LABEL[active.kind]}
+            {exercise && !active.awaitingAck ? ` • ${exercise.name}` : ""}
             {active.awaitingAck ? " • Waiting for confirmation" : ""}
           </span>
           <button
@@ -106,12 +226,45 @@ export function PopupView({ snapshot }: PopupViewProps) {
           </div>
 
           <div className="popup-copy">
-            <h2>{active.title}</h2>
-            <p>
-              {active.awaitingAck
-                ? "Click Done when you're ready so the next timer starts."
-                : active.tip}
-            </p>
+            {active.awaitingAck ? (
+              <>
+                <h2>{active.title}</h2>
+                <p>Click Done when you're ready so the next timer starts.</p>
+              </>
+            ) : exercise && currentStep ? (
+              <>
+                <div className="exercise-step-meta">
+                  <span>
+                    Step {stepIdx + 1} of {exercise.steps.length}
+                  </span>
+                  <div className="step-segments" role="tablist" aria-label="Exercise steps">
+                    {exercise.steps.map((step, idx) => (
+                      <button
+                        key={step.title}
+                        type="button"
+                        className={`step-segment ${
+                          idx === stepIdx
+                            ? "is-active"
+                            : idx < stepIdx
+                              ? "is-done"
+                              : ""
+                        }`}
+                        title={step.title}
+                        aria-label={`Step ${idx + 1}: ${step.title}`}
+                        onClick={() => setManualStepIdx(idx)}
+                      />
+                    ))}
+                  </div>
+                </div>
+                <h2>{currentStep.title}</h2>
+                <p>{currentStep.instruction}</p>
+              </>
+            ) : (
+              <>
+                <h2>{active.title}</h2>
+                <p>{active.tip}</p>
+              </>
+            )}
           </div>
         </div>
 

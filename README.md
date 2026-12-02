@@ -16,20 +16,23 @@ A lightweight desktop break & hydration reminder built with **Tauri v2**, **Rust
 - **Persistent Confirmation Popups**
   - Choose between a centered **Overlay** or a compact **Corner Card** per reminder.
   - By default, popups stay open until you confirm **Done**, **Snooze**, or **Skip**—so reminders don't silently disappear if you weren't looking.
+- **Guided Multi-Step Exercises**
+  - Step-by-step eye drills (20-20-20 Focus Shift, Slow Blink Reset, Warm Palming) and desk stretches (Cervical Chin Tucks, Shoulder Blade Rolls, Standing Lumbar Stretch, Standing Calf & Hip Stretch) during active breaks.
+- **10-Second Pre-Break Warning & Quick Delay**
+  - Configurable corner heads-up warning (`0–60s`, default `10s`) before centered **Overlay** breaks pop up, with a **Delay 2m** action so breaks never catch you mid-sentence.
+- **Smart Fullscreen Auto-DND & Idle/AFK Detection**
+  - Detects fullscreen apps, games, and presentation mode on Windows (`SHQueryUserNotificationState`) to automatically activate a short, time-capped DND session (strictly within `maxDurationMinutes`).
+  - Idle / AFK detection (`GetLastInputInfo`) automatically pauses timers when you step away and resets eye/posture timers after extended absence.
+- **Work Hours Schedule & Late-Night Wind-Down**
+  - Configure active work hours (e.g., `09:00–20:00`) and a late-night wind-down alert hour (default `22:00`); timers pause quietly outside your schedule.
+- **7-Day Habit History & Insights**
+  - Rolling daily history persisted up to 30 days, with a dedicated **History** tab showing 7-day totals and daily breakdowns for eye breaks, posture stretches, hydration, and DND minutes.
+- **Chime Volume & Global Shortcuts**
+  - Configurable gentle chime volume (`0%–100%`) with test preview and subtle pre-break warning tick.
+  - Global keyboard shortcuts (`Ctrl+Alt+D` to toggle DND, `Ctrl+Alt+W` to log `+1` water glass).
 - **Background Tray & Windows Startup**
   - Authoritative 1-second Rust timer thread (no background WebView throttling).
   - Single-instance guard, persistent JSON state across restarts, system tray quick controls, and optional **Launch on Windows startup** (`--minimized`).
-
-## Roadmap
-
-Planned upcoming features (tracked feature-by-feature):
-- Idle / AFK detection (`GetLastInputInfo`)
-- 10-second pre-break heads-up notification
-- Smart auto-DND for fullscreen apps / calls (within the hard DND cap)
-- Guided stretch & eye exercise routines
-- Work hours schedule & wind-down alert
-- 7-day habit history view
-- Global hotkeys & chime volume control
 
 ## Development Setup
 
@@ -60,9 +63,12 @@ npm run build
 
 ## Project Structure
 
-- `src/` — React + TypeScript dashboard & popup views
-- `src-tauri/src/engine.rs` — Core timer, DND cap, and persistence state machine + unit tests
-- `src-tauri/src/lib.rs` — Tauri runtime, system tray, multi-window management, and autostart/single-instance setup
+- `src/` — React + TypeScript dashboard, history view, guided exercises, and popup views
+- `src-tauri/src/engine.rs` — Core timer, pre-break warning, work hours, DND cap, and persistence state machine + unit tests
+- `src-tauri/src/idle.rs` — Windows idle/AFK detection (`GetLastInputInfo`)
+- `src-tauri/src/sensors.rs` — Windows fullscreen & presentation mode detection (`SHQueryUserNotificationState`)
+- `src-tauri/src/history.rs` — Rolling 30-day daily habit history JSON store + unit tests
+- `src-tauri/src/lib.rs` — Tauri runtime, system tray, global shortcuts, multi-window management, and autostart/single-instance setup
 - `src-tauri/icons/` — App icons and Windows NSIS/WiX installer artwork
 
 ## Contributing

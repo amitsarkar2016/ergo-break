@@ -7,6 +7,7 @@ import {
 } from "@tauri-apps/plugin-autostart";
 import type {
   AppConfig,
+  DailyRecord,
   DndState,
   EngineSnapshot,
   ReminderKind,
@@ -47,17 +48,28 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
       defaultDurationMinutes: 25,
       dailyDndBudgetMinutes: 120,
       catchUpAfterDnd: true,
+      autoDndFullscreen: true,
     },
     idle: {
       enabled: true,
       pauseAfterMinutes: 3,
       resetAfterMinutes: 5,
     },
+    workHours: {
+      enabled: false,
+      startHour: 9,
+      startMinute: 0,
+      endHour: 20,
+      endMinute: 0,
+      lateNightAlertHour: 22,
+    },
     snoozeMinutes: 5,
     waterGoalGlasses: 8,
     paused: false,
     startMinimized: false,
     requireAck: true,
+    preBreakWarningSeconds: 10,
+    soundVolume: 0.7,
   },
   countdowns: {
     blinkSeconds: 20 * 60,
@@ -65,6 +77,7 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
     waterSeconds: 40 * 60,
   },
   activeBreak: null,
+  pendingWarning: null,
   dnd: {
     active: false,
     remainingSeconds: 0,
@@ -79,6 +92,10 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
     idleSeconds: 0,
     justReturnedWithReset: false,
   },
+  workHours: {
+    outsideWorkHours: false,
+    isLateNight: false,
+  },
   stats: {
     date: new Date().toISOString().slice(0, 10),
     blinksCompleted: 0,
@@ -91,6 +108,40 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
 };
 
 let browserPreviewState: EngineSnapshot = structuredClone(DEFAULT_SNAPSHOT);
+
+function buildPreviewHistory(days: number): DailyRecord[] {
+  const count = Math.max(1, Math.min(30, days));
+  const records: DailyRecord[] = [];
+  const todayStats = browserPreviewState.stats;
+
+  for (let offset = 0; offset < count; offset += 1) {
+    if (offset === 0) {
+      records.push({
+        date: todayStats.date,
+        blinksCompleted: todayStats.blinksCompleted,
+        postureCompleted: todayStats.postureCompleted,
+        waterGlasses: todayStats.waterGlasses,
+        remindersSkipped: todayStats.remindersSkipped,
+        dndSecondsUsed: todayStats.dndSecondsUsedToday,
+      });
+      continue;
+    }
+
+    const d = new Date();
+    d.setDate(d.getDate() - offset);
+    const iso = d.toISOString().slice(0, 10);
+    records.push({
+      date: iso,
+      blinksCompleted: Math.max(0, 14 - offset),
+      postureCompleted: Math.max(0, 6 - (offset % 3)),
+      waterGlasses: Math.max(2, 8 - (offset % 4)),
+      remindersSkipped: offset % 2,
+      dndSecondsUsed: (offset % 3) * 15 * 60,
+    });
+  }
+
+  return records;
+}
 
 export async function getState(): Promise<EngineSnapshot> {
   if (isTauriRuntime()) {
@@ -147,6 +198,14 @@ export async function completeBreak(): Promise<EngineSnapshot> {
   if (isTauriRuntime()) {
     return invoke<EngineSnapshot>("complete_break");
   }
+  const active = browserPreviewState.activeBreak;
+  if (active) {
+    if (active.kind === "blink") browserPreviewState.stats.blinksCompleted += 1;
+    if (active.kind === "posture") {
+      browserPreviewState.stats.postureCompleted += 1;
+    }
+    if (active.kind === "water") browserPreviewState.stats.waterGlasses += 1;
+  }
   browserPreviewState.activeBreak = null;
   return structuredClone(browserPreviewState);
 }
@@ -154,6 +213,9 @@ export async function completeBreak(): Promise<EngineSnapshot> {
 export async function skipBreak(): Promise<EngineSnapshot> {
   if (isTauriRuntime()) {
     return invoke<EngineSnapshot>("skip_break");
+  }
+  if (browserPreviewState.activeBreak) {
+    browserPreviewState.stats.remindersSkipped += 1;
   }
   browserPreviewState.activeBreak = null;
   return structuredClone(browserPreviewState);
@@ -165,6 +227,32 @@ export async function snoozeBreak(): Promise<EngineSnapshot> {
   }
   browserPreviewState.activeBreak = null;
   return structuredClone(browserPreviewState);
+}
+
+export async function delayWarning(minutes = 2): Promise<EngineSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<EngineSnapshot>("delay_warning", { minutes });
+  }
+  const warning = browserPreviewState.pendingWarning;
+  if (warning) {
+    const added = Math.max(1, minutes) * 60;
+    if (warning.kind === "blink") {
+      browserPreviewState.countdowns.blinkSeconds += added;
+    } else if (warning.kind === "posture") {
+      browserPreviewState.countdowns.postureSeconds += added;
+    } else {
+      browserPreviewState.countdowns.waterSeconds += added;
+    }
+    browserPreviewState.pendingWarning = null;
+  }
+  return structuredClone(browserPreviewState);
+}
+
+export async function getHistory(days = 7): Promise<DailyRecord[]> {
+  if (isTauriRuntime()) {
+    return invoke<DailyRecord[]>("get_history", { days });
+  }
+  return buildPreviewHistory(days);
 }
 
 export async function logWater(): Promise<EngineSnapshot> {
@@ -182,6 +270,7 @@ export async function triggerTestBreak(
     return invoke<EngineSnapshot>("trigger_test_break", { kind });
   }
   const cfg = browserPreviewState.config[kind];
+  browserPreviewState.pendingWarning = null;
   browserPreviewState.activeBreak = {
     kind,
     popupStyle: cfg.popupStyle,

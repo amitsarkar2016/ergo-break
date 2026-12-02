@@ -15,6 +15,7 @@ export interface DndConfig {
   defaultDurationMinutes: number;
   dailyDndBudgetMinutes: number;
   catchUpAfterDnd: boolean;
+  autoDndFullscreen: boolean;
 }
 
 export interface IdleConfig {
@@ -23,10 +24,29 @@ export interface IdleConfig {
   resetAfterMinutes: number;
 }
 
+export interface WorkHoursConfig {
+  enabled: boolean;
+  startHour: number;
+  startMinute: number;
+  endHour: number;
+  endMinute: number;
+  lateNightAlertHour: number;
+}
+
 export interface IdleState {
   isIdle: boolean;
   idleSeconds: number;
   justReturnedWithReset: boolean;
+}
+
+export interface WorkHoursState {
+  outsideWorkHours: boolean;
+  isLateNight: boolean;
+}
+
+export interface PendingWarning {
+  kind: ReminderKind;
+  secondsUntilBreak: number;
 }
 
 export interface AppConfig {
@@ -35,11 +55,14 @@ export interface AppConfig {
   water: ReminderConfig;
   dnd: DndConfig;
   idle: IdleConfig;
+  workHours: WorkHoursConfig;
   snoozeMinutes: number;
   waterGoalGlasses: number;
   paused: boolean;
   startMinimized: boolean;
   requireAck: boolean;
+  preBreakWarningSeconds: number;
+  soundVolume: number;
 }
 
 export interface ActiveBreak {
@@ -73,6 +96,15 @@ export interface DailyStats {
   dndSecondsUsedToday: number;
 }
 
+export interface DailyRecord {
+  date: string;
+  blinksCompleted: number;
+  postureCompleted: number;
+  waterGlasses: number;
+  remindersSkipped: number;
+  dndSecondsUsed: number;
+}
+
 export interface CountdownSet {
   blinkSeconds: number;
   postureSeconds: number;
@@ -83,8 +115,10 @@ export interface EngineSnapshot {
   config: AppConfig;
   countdowns: CountdownSet;
   activeBreak: ActiveBreak | null;
+  pendingWarning: PendingWarning | null;
   dnd: DndState;
   idle: IdleState;
+  workHours: WorkHoursState;
   stats: DailyStats;
   dndJustExpired: boolean;
 }

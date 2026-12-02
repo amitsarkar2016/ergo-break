@@ -36,10 +36,79 @@ pub struct DndConfig {
     pub daily_dnd_budget_minutes: u32,
     /// Whether overdue reminders during DND trigger in a staggered catch-up once DND expires.
     pub catch_up_after_dnd: bool,
+    /// Automatically trigger short time-capped DND when fullscreen or presentation mode is detected.
+    #[serde(default = "default_true")]
+    pub auto_dnd_fullscreen: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_pre_break_warning_seconds() -> u32 {
+    10
+}
+
+fn default_sound_volume() -> f32 {
+    0.7
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkHoursConfig {
+    pub enabled: bool,
+    pub start_hour: u32,
+    pub start_minute: u32,
+    pub end_hour: u32,
+    pub end_minute: u32,
+    pub late_night_alert_hour: u32,
+}
+
+impl Default for WorkHoursConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 9,
+            start_minute: 0,
+            end_hour: 20,
+            end_minute: 0,
+            late_night_alert_hour: 22,
+        }
+    }
+}
+
+impl WorkHoursConfig {
+    pub fn sanitize(&mut self) {
+        self.start_hour = self.start_hour.min(23);
+        self.start_minute = self.start_minute.min(59);
+        self.end_hour = self.end_hour.min(23);
+        self.end_minute = self.end_minute.min(59);
+        self.late_night_alert_hour = self.late_night_alert_hour.min(23);
+    }
+
+    pub fn is_within_work_hours(&self, hour: u32, minute: u32) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let now_mins = (hour.min(23) * 60) + minute.min(59);
+        let start_mins = self.start_hour * 60 + self.start_minute;
+        let end_mins = self.end_hour * 60 + self.end_minute;
+        if start_mins == end_mins {
+            true
+        } else if start_mins < end_mins {
+            now_mins >= start_mins && now_mins < end_mins
+        } else {
+            now_mins >= start_mins || now_mins < end_mins
+        }
+    }
+
+    pub fn is_late_night(&self, hour: u32) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let h = hour.min(23);
+        h >= self.late_night_alert_hour || h < 4
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +138,14 @@ pub struct AppConfig {
     pub dnd: DndConfig,
     #[serde(default)]
     pub idle: IdleConfig,
+    #[serde(default)]
+    pub work_hours: WorkHoursConfig,
+    /// Seconds before an Overlay break pops up to show a corner heads-up warning (0 = disabled).
+    #[serde(default = "default_pre_break_warning_seconds")]
+    pub pre_break_warning_seconds: u32,
+    /// Chime audio volume in range 0.0..=1.0.
+    #[serde(default = "default_sound_volume")]
+    pub sound_volume: f32,
     pub snooze_minutes: u32,
     pub water_goal_glasses: u32,
     pub paused: bool,
@@ -108,8 +185,12 @@ impl Default for AppConfig {
                 default_duration_minutes: 25,
                 daily_dnd_budget_minutes: 120,
                 catch_up_after_dnd: true,
+                auto_dnd_fullscreen: true,
             },
             idle: IdleConfig::default(),
+            work_hours: WorkHoursConfig::default(),
+            pre_break_warning_seconds: 10,
+            sound_volume: 0.7,
             snooze_minutes: 5,
             water_goal_glasses: 8,
             paused: false,
@@ -147,6 +228,14 @@ impl AppConfig {
             .idle
             .reset_after_minutes
             .clamp(self.idle.pause_after_minutes, 60);
+
+        self.work_hours.sanitize();
+        self.pre_break_warning_seconds = self.pre_break_warning_seconds.min(60);
+        if !self.sound_volume.is_finite() {
+            self.sound_volume = 0.7;
+        } else {
+            self.sound_volume = self.sound_volume.clamp(0.0, 1.0);
+        }
 
         self.snooze_minutes = self.snooze_minutes.clamp(1, 30);
         self.water_goal_glasses = self.water_goal_glasses.clamp(1, 24);
@@ -228,15 +317,33 @@ pub struct IdleState {
     pub just_returned_with_reset: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingWarning {
+    pub kind: ReminderKind,
+    pub seconds_until_break: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkHoursState {
+    pub outside_work_hours: bool,
+    pub is_late_night: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
     pub config: AppConfig,
     pub countdowns: CountdownSet,
     pub active_break: Option<ActiveBreak>,
+    #[serde(default)]
+    pub pending_warning: Option<PendingWarning>,
     pub dnd: DndState,
     #[serde(default)]
     pub idle: IdleState,
+    #[serde(default)]
+    pub work_hours: WorkHoursState,
     pub stats: DailyStats,
     pub dnd_just_expired: bool,
     #[serde(default)]
@@ -254,11 +361,15 @@ pub struct Engine {
     pub config: AppConfig,
     pub countdowns: CountdownSet,
     pub active_break: Option<ActiveBreak>,
+    pub pending_warning: Option<PendingWarning>,
     pub dnd: DndState,
     pub idle: IdleState,
+    pub work_hours: WorkHoursState,
     pub stats: DailyStats,
     pub dnd_just_expired: bool,
     idle_reset_applied: bool,
+    auto_dnd_triggered: bool,
+    was_fullscreen: bool,
     tip_cursor: usize,
 }
 
@@ -274,11 +385,15 @@ impl Engine {
             config,
             countdowns,
             active_break: None,
+            pending_warning: None,
             dnd: DndState::default(),
             idle: IdleState::default(),
+            work_hours: WorkHoursState::default(),
             stats: DailyStats::new(today),
             dnd_just_expired: false,
             idle_reset_applied: false,
+            auto_dnd_triggered: false,
+            was_fullscreen: false,
             tip_cursor: 0,
         }
     }
@@ -289,11 +404,15 @@ impl Engine {
             config: snapshot.config,
             countdowns: snapshot.countdowns,
             active_break: None, // Never boot straight into a stale popup
+            pending_warning: None,
             dnd: snapshot.dnd,
             idle: IdleState::default(),
+            work_hours: WorkHoursState::default(),
             stats: snapshot.stats,
             dnd_just_expired: false,
             idle_reset_applied: false,
+            auto_dnd_triggered: false,
+            was_fullscreen: false,
             tip_cursor: 0,
         };
         engine.roll_day_if_needed(today);
@@ -318,8 +437,10 @@ impl Engine {
             config: self.config.clone(),
             countdowns: self.countdowns.clone(),
             active_break: self.active_break.clone(),
+            pending_warning: self.pending_warning.clone(),
             dnd: self.dnd.clone(),
             idle: self.idle.clone(),
+            work_hours: self.work_hours.clone(),
             stats: self.stats.clone(),
             dnd_just_expired: self.dnd_just_expired,
             last_saved_unix: now_unix,
@@ -362,12 +483,33 @@ impl Engine {
 
         if old_blink != new_blink {
             self.countdowns.blink_seconds = new_blink;
+            if self
+                .pending_warning
+                .as_ref()
+                .is_some_and(|w| w.kind == ReminderKind::Blink)
+            {
+                self.pending_warning = None;
+            }
         }
         if old_posture != new_posture {
             self.countdowns.posture_seconds = new_posture;
+            if self
+                .pending_warning
+                .as_ref()
+                .is_some_and(|w| w.kind == ReminderKind::Posture)
+            {
+                self.pending_warning = None;
+            }
         }
         if old_water != new_water {
             self.countdowns.water_seconds = new_water;
+            if self
+                .pending_warning
+                .as_ref()
+                .is_some_and(|w| w.kind == ReminderKind::Water)
+            {
+                self.pending_warning = None;
+            }
         }
 
         // If DND is active and max cap was lowered, enforce the lower cap immediately.
@@ -416,6 +558,7 @@ impl Engine {
             return (self.dnd.clone(), PopupAction::None);
         }
 
+        self.auto_dnd_triggered = false;
         self.dnd_just_expired = false;
         self.dnd = DndState {
             active: true,
@@ -427,12 +570,20 @@ impl Engine {
             reason,
         };
 
-        // Dismiss active popup cleanly if user enters DND.
+        // Dismiss active popup or pending warning cleanly if user enters DND.
         let popup_action = if let Some(active) = self.active_break.take() {
+            self.pending_warning = None;
             if self.config.dnd.catch_up_after_dnd {
                 self.set_countdown(active.kind, 0);
             } else {
                 self.reset_countdown(active.kind);
+            }
+            PopupAction::Hide
+        } else if let Some(warning) = self.pending_warning.take() {
+            if self.config.dnd.catch_up_after_dnd {
+                self.set_countdown(warning.kind, 0);
+            } else {
+                self.reset_countdown(warning.kind);
             }
             PopupAction::Hide
         } else {
@@ -443,6 +594,7 @@ impl Engine {
     }
 
     pub fn stop_dnd(&mut self) -> PopupAction {
+        self.auto_dnd_triggered = false;
         if !self.dnd.active {
             return PopupAction::None;
         }
@@ -473,19 +625,61 @@ impl Engine {
 
     #[allow(dead_code)]
     pub fn tick_one_second(&mut self, today: &str) -> PopupAction {
-        self.tick_one_second_with_idle(today, 0)
+        self.tick_one_second_with_context(today, 0, 12, 0, false)
     }
 
+    #[allow(dead_code)]
     pub fn tick_one_second_with_idle(&mut self, today: &str, idle_seconds: u32) -> PopupAction {
+        self.tick_one_second_with_context(today, idle_seconds, 12, 0, false)
+    }
+
+    pub fn tick_one_second_with_context(
+        &mut self,
+        today: &str,
+        idle_seconds: u32,
+        local_hour: u32,
+        local_minute: u32,
+        is_fullscreen: bool,
+    ) -> PopupAction {
         self.roll_day_if_needed(today);
         self.dnd_just_expired = false;
         self.idle.just_returned_with_reset = false;
+
+        let outside_work_hours = !self
+            .config
+            .work_hours
+            .is_within_work_hours(local_hour, local_minute);
+        let is_late_night = self.config.work_hours.is_late_night(local_hour);
+        self.work_hours = WorkHoursState {
+            outside_work_hours,
+            is_late_night,
+        };
 
         if self.config.paused {
             self.idle.is_idle = false;
             self.idle.idle_seconds = 0;
             self.idle_reset_applied = false;
+            self.was_fullscreen = is_fullscreen && self.config.dnd.auto_dnd_fullscreen;
             return PopupAction::None;
+        }
+
+        if outside_work_hours {
+            self.idle.is_idle = false;
+            self.idle.idle_seconds = 0;
+            self.idle_reset_applied = false;
+
+            if self.dnd.active {
+                self.tick_dnd_one_second();
+            }
+
+            if let Some(warning) = self.pending_warning.take() {
+                self.reset_countdown(warning.kind);
+                return PopupAction::Hide;
+            }
+
+            if self.active_break.is_none() {
+                return PopupAction::None;
+            }
         }
 
         if self.config.idle.enabled {
@@ -498,21 +692,19 @@ impl Engine {
 
                 // DND still counts down while away so DND caps remain accurate.
                 if self.dnd.active {
-                    self.stats.dnd_seconds_used_today =
-                        self.stats.dnd_seconds_used_today.saturating_add(1);
-                    if self.dnd.remaining_seconds > 1 {
-                        self.dnd.remaining_seconds -= 1;
-                    } else {
-                        self.dnd.active = false;
-                        self.dnd.remaining_seconds = 0;
-                        self.dnd_just_expired = true;
-                    }
+                    self.tick_dnd_one_second();
                 }
 
                 if idle_seconds >= reset_threshold && !self.idle_reset_applied {
                     self.idle_reset_applied = true;
                     self.reset_countdown(ReminderKind::Blink);
                     self.reset_countdown(ReminderKind::Posture);
+                    if let Some(warning) = &self.pending_warning {
+                        if matches!(warning.kind, ReminderKind::Blink | ReminderKind::Posture) {
+                            self.pending_warning = None;
+                            return PopupAction::Hide;
+                        }
+                    }
                     if let Some(active) = &self.active_break {
                         if matches!(active.kind, ReminderKind::Blink | ReminderKind::Posture) {
                             self.active_break = None;
@@ -534,6 +726,34 @@ impl Engine {
             self.idle.is_idle = false;
             self.idle.idle_seconds = 0;
             self.idle_reset_applied = false;
+        }
+
+        // Smart Auto-DND when fullscreen/presenting (strictly capped <= max_duration_minutes).
+        if self.config.dnd.auto_dnd_fullscreen && !outside_work_hours {
+            if is_fullscreen && !self.was_fullscreen && !self.dnd.active {
+                let auto_minutes = 15.min(self.config.dnd.max_duration_minutes).max(1);
+                let (dnd_state, act) = self.start_dnd(
+                    auto_minutes,
+                    Some("Auto-DND (Fullscreen / Presentation)".to_string()),
+                );
+                if dnd_state.active {
+                    self.auto_dnd_triggered = true;
+                }
+                self.was_fullscreen = true;
+                if act != PopupAction::None {
+                    return act;
+                }
+            } else if !is_fullscreen && self.was_fullscreen {
+                self.was_fullscreen = false;
+                if self.auto_dnd_triggered && self.dnd.active {
+                    self.auto_dnd_triggered = false;
+                    let _ = self.stop_dnd();
+                }
+            } else {
+                self.was_fullscreen = is_fullscreen;
+            }
+        } else {
+            self.was_fullscreen = false;
         }
 
         // 1. Tick active break countdown if a popup is currently displayed.
@@ -567,8 +787,6 @@ impl Engine {
 
         // 2. Tick DND countdown if active.
         if self.dnd.active {
-            self.stats.dnd_seconds_used_today = self.stats.dnd_seconds_used_today.saturating_add(1);
-
             // Tick background timers down toward 0 (overdue) without popping up during DND.
             for kind in [ReminderKind::Blink, ReminderKind::Posture, ReminderKind::Water] {
                 if self.config.reminder_config(kind).enabled {
@@ -579,27 +797,62 @@ impl Engine {
                 }
             }
 
-            if self.dnd.remaining_seconds > 1 {
-                self.dnd.remaining_seconds -= 1;
-            } else {
-                self.dnd.active = false;
-                self.dnd.remaining_seconds = 0;
-                self.dnd_just_expired = true;
+            if self.tick_dnd_one_second() {
                 self.handle_dnd_expiry();
             }
 
             return PopupAction::None;
         }
 
-        // 3. Normal mode: tick enabled reminders and trigger at most one at a time.
+        // 3. Tick active pre-break warning if displayed in the corner.
+        if let Some(mut warning) = self.pending_warning.take() {
+            for kind in [ReminderKind::Posture, ReminderKind::Blink, ReminderKind::Water] {
+                if kind == warning.kind || !self.config.reminder_config(kind).enabled {
+                    continue;
+                }
+                let current = self.get_countdown(kind);
+                if current > 1 {
+                    self.set_countdown(kind, current - 1);
+                } else {
+                    self.set_countdown(kind, 45);
+                }
+            }
+
+            if warning.seconds_until_break > 1 {
+                warning.seconds_until_break -= 1;
+                self.set_countdown(warning.kind, warning.seconds_until_break);
+                self.pending_warning = Some(warning);
+                return PopupAction::None;
+            } else {
+                self.set_countdown(warning.kind, 0);
+                let style = self.open_break(warning.kind);
+                return PopupAction::Show(style);
+            }
+        }
+
+        // 4. Normal mode: tick enabled reminders and trigger at most one break or pre-break warning.
+        let warn_secs = self.config.pre_break_warning_seconds;
         let mut triggered: Option<ReminderKind> = None;
+        let mut new_warning: Option<PendingWarning> = None;
+
         for kind in [ReminderKind::Posture, ReminderKind::Blink, ReminderKind::Water] {
             if !self.config.reminder_config(kind).enabled {
                 continue;
             }
             let current = self.get_countdown(kind);
             if current > 1 {
-                self.set_countdown(kind, current - 1);
+                let next = current - 1;
+                self.set_countdown(kind, next);
+                if warn_secs > 0
+                    && next == warn_secs
+                    && self.config.reminder_config(kind).popup_style == PopupStyle::Overlay
+                    && new_warning.is_none()
+                {
+                    new_warning = Some(PendingWarning {
+                        kind,
+                        seconds_until_break: warn_secs,
+                    });
+                }
             } else if triggered.is_none() {
                 self.set_countdown(kind, 0);
                 triggered = Some(kind);
@@ -614,10 +867,42 @@ impl Engine {
             return PopupAction::Show(style);
         }
 
+        if let Some(warning) = new_warning {
+            self.pending_warning = Some(warning);
+            return PopupAction::Show(PopupStyle::Corner);
+        }
+
+        PopupAction::None
+    }
+
+    fn tick_dnd_one_second(&mut self) -> bool {
+        self.stats.dnd_seconds_used_today = self.stats.dnd_seconds_used_today.saturating_add(1);
+        if self.dnd.remaining_seconds > 1 {
+            self.dnd.remaining_seconds -= 1;
+            false
+        } else {
+            self.dnd.active = false;
+            self.dnd.remaining_seconds = 0;
+            self.dnd_just_expired = true;
+            self.auto_dnd_triggered = false;
+            true
+        }
+    }
+
+    pub fn delay_warning(&mut self, minutes: Option<u32>) -> PopupAction {
+        let delay_mins = match minutes {
+            Some(m) if m > 0 => m.min(30),
+            _ => 2,
+        };
+        if let Some(warning) = self.pending_warning.take() {
+            self.set_countdown(warning.kind, delay_mins * 60);
+            return PopupAction::Hide;
+        }
         PopupAction::None
     }
 
     pub fn trigger_now(&mut self, kind: ReminderKind) -> PopupAction {
+        self.pending_warning = None;
         let style = self.open_break(kind);
         PopupAction::Show(style)
     }
@@ -657,11 +942,16 @@ impl Engine {
 
     pub fn toggle_pause(&mut self) -> PopupAction {
         self.config.paused = !self.config.paused;
-        if self.config.paused && self.active_break.is_some() {
+        if self.config.paused {
             if let Some(active) = self.active_break.take() {
+                self.pending_warning = None;
                 self.reset_countdown(active.kind);
+                return PopupAction::Hide;
             }
-            return PopupAction::Hide;
+            if let Some(warning) = self.pending_warning.take() {
+                self.reset_countdown(warning.kind);
+                return PopupAction::Hide;
+            }
         }
         PopupAction::None
     }
@@ -928,5 +1218,136 @@ mod tests {
         engine.tick_one_second_with_idle("2026-12-02", 0);
         assert!(!engine.idle.is_idle);
         assert!(engine.idle.just_returned_with_reset);
+    }
+
+    #[test]
+    fn pre_break_warning_triggers_corner_before_overlay_and_supports_delay() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.pre_break_warning_seconds = 10;
+        engine.countdowns.blink_seconds = 11;
+        engine.countdowns.posture_seconds = 500;
+        engine.countdowns.water_seconds = 500;
+
+        // 11 -> 10 opens corner warning
+        let act = engine.tick_one_second("2026-12-02");
+        assert_eq!(act, PopupAction::Show(PopupStyle::Corner));
+        let warn = engine.pending_warning.as_ref().expect("warning active");
+        assert_eq!(warn.kind, ReminderKind::Blink);
+        assert_eq!(warn.seconds_until_break, 10);
+        assert!(engine.active_break.is_none());
+
+        // Count down 3 seconds -> 7s remaining
+        for _ in 0..3 {
+            assert_eq!(engine.tick_one_second("2026-12-02"), PopupAction::None);
+        }
+        assert_eq!(engine.pending_warning.as_ref().unwrap().seconds_until_break, 7);
+
+        // Delay warning defaults to 2 minutes (120s)
+        let delay_act = engine.delay_warning(None);
+        assert_eq!(delay_act, PopupAction::Hide);
+        assert!(engine.pending_warning.is_none());
+        assert_eq!(engine.countdowns.blink_seconds, 120);
+
+        // When warning runs all the way to 0, it switches to full Overlay break
+        engine.countdowns.blink_seconds = 11;
+        assert_eq!(
+            engine.tick_one_second("2026-12-02"),
+            PopupAction::Show(PopupStyle::Corner)
+        );
+        for _ in 0..9 {
+            assert_eq!(engine.tick_one_second("2026-12-02"), PopupAction::None);
+        }
+        assert_eq!(engine.pending_warning.as_ref().unwrap().seconds_until_break, 1);
+
+        let open_act = engine.tick_one_second("2026-12-02");
+        assert_eq!(open_act, PopupAction::Show(PopupStyle::Overlay));
+        assert!(engine.pending_warning.is_none());
+        assert_eq!(engine.active_break.as_ref().unwrap().kind, ReminderKind::Blink);
+    }
+
+    #[test]
+    fn corner_reminders_skip_pre_break_warning() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.pre_break_warning_seconds = 10;
+        engine.countdowns.blink_seconds = 500;
+        engine.countdowns.posture_seconds = 500;
+        engine.countdowns.water_seconds = 11; // Water is PopupStyle::Corner
+
+        assert_eq!(engine.tick_one_second("2026-12-02"), PopupAction::None);
+        assert!(engine.pending_warning.is_none());
+        assert_eq!(engine.countdowns.water_seconds, 10);
+    }
+
+    #[test]
+    fn work_hours_pause_timers_outside_schedule_and_flag_late_night() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.work_hours = WorkHoursConfig {
+            enabled: true,
+            start_hour: 9,
+            start_minute: 0,
+            end_hour: 20,
+            end_minute: 0,
+            late_night_alert_hour: 22,
+        };
+        engine.countdowns.blink_seconds = 100;
+        engine.countdowns.posture_seconds = 200;
+        engine.countdowns.water_seconds = 300;
+
+        // 20:30 is outside 09:00..20:00 -> timers pause quietly
+        let act = engine.tick_one_second_with_context("2026-12-02", 0, 20, 30, false);
+        assert_eq!(act, PopupAction::None);
+        assert!(engine.work_hours.outside_work_hours);
+        assert!(!engine.work_hours.is_late_night);
+        assert_eq!(engine.countdowns.blink_seconds, 100);
+        assert_eq!(engine.countdowns.posture_seconds, 200);
+        assert_eq!(engine.countdowns.water_seconds, 300);
+
+        // 22:15 is outside work hours and triggers late-night wind-down flag
+        engine.tick_one_second_with_context("2026-12-02", 0, 22, 15, false);
+        assert!(engine.work_hours.outside_work_hours);
+        assert!(engine.work_hours.is_late_night);
+        assert_eq!(engine.countdowns.blink_seconds, 100);
+
+        // 10:00 is inside work hours -> timers resume
+        engine.tick_one_second_with_context("2026-12-02", 0, 10, 0, false);
+        assert!(!engine.work_hours.outside_work_hours);
+        assert!(!engine.work_hours.is_late_night);
+        assert_eq!(engine.countdowns.blink_seconds, 99);
+    }
+
+    #[test]
+    fn sound_volume_and_pre_break_warning_sanitize_properly() {
+        let mut cfg = AppConfig::default();
+        cfg.sound_volume = 1.8;
+        cfg.pre_break_warning_seconds = 120;
+        cfg.sanitize();
+        assert_eq!(cfg.sound_volume, 1.0);
+        assert_eq!(cfg.pre_break_warning_seconds, 60);
+
+        cfg.sound_volume = -0.4;
+        cfg.sanitize();
+        assert_eq!(cfg.sound_volume, 0.0);
+
+        cfg.sound_volume = f32::NAN;
+        cfg.sanitize();
+        assert!((cfg.sound_volume - 0.7).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn auto_dnd_fullscreen_respects_cap_and_exits_cleanly() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.dnd.max_duration_minutes = 10;
+        engine.config.dnd.auto_dnd_fullscreen = true;
+
+        // Enter fullscreen -> starts capped auto-DND (<= 10m)
+        let act = engine.tick_one_second_with_context("2026-12-02", 0, 12, 0, true);
+        assert_eq!(act, PopupAction::None);
+        assert!(engine.dnd.active);
+        assert_eq!(engine.dnd.applied_minutes, 10);
+        assert!(engine.dnd.remaining_seconds <= 10 * 60);
+
+        // Exit fullscreen -> stops auto-triggered DND
+        engine.tick_one_second_with_context("2026-12-02", 0, 12, 0, false);
+        assert!(!engine.dnd.active);
     }
 }
