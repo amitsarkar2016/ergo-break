@@ -1,0 +1,798 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReminderKind {
+    Blink,
+    Posture,
+    Water,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PopupStyle {
+    Overlay,
+    Corner,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderConfig {
+    pub enabled: bool,
+    pub interval_minutes: u32,
+    pub break_seconds: u32,
+    pub popup_style: PopupStyle,
+    pub sound_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DndConfig {
+    /// Hard maximum duration for a single DND session (minutes).
+    pub max_duration_minutes: u32,
+    /// Default quick-toggle duration (minutes), clamped to max_duration_minutes.
+    pub default_duration_minutes: u32,
+    /// Optional total daily DND budget in minutes (0 = unlimited daily total, per-session cap still applies).
+    pub daily_dnd_budget_minutes: u32,
+    /// Whether overdue reminders during DND trigger in a staggered catch-up once DND expires.
+    pub catch_up_after_dnd: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    pub blink: ReminderConfig,
+    pub posture: ReminderConfig,
+    pub water: ReminderConfig,
+    pub dnd: DndConfig,
+    pub snooze_minutes: u32,
+    pub water_goal_glasses: u32,
+    pub paused: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// When true (default), popups stay visible after break countdown reaches 0 until acknowledged.
+    #[serde(default = "default_true")]
+    pub require_ack: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            blink: ReminderConfig {
+                enabled: true,
+                interval_minutes: 20,
+                break_seconds: 20,
+                popup_style: PopupStyle::Overlay,
+                sound_enabled: true,
+            },
+            posture: ReminderConfig {
+                enabled: true,
+                interval_minutes: 45,
+                break_seconds: 120,
+                popup_style: PopupStyle::Overlay,
+                sound_enabled: true,
+            },
+            water: ReminderConfig {
+                enabled: true,
+                interval_minutes: 40,
+                break_seconds: 15,
+                popup_style: PopupStyle::Corner,
+                sound_enabled: true,
+            },
+            dnd: DndConfig {
+                max_duration_minutes: 60,
+                default_duration_minutes: 25,
+                daily_dnd_budget_minutes: 120,
+                catch_up_after_dnd: true,
+            },
+            snooze_minutes: 5,
+            water_goal_glasses: 8,
+            paused: false,
+            start_minimized: false,
+            require_ack: true,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn sanitize(&mut self) {
+        self.blink.interval_minutes = self.blink.interval_minutes.clamp(1, 240);
+        self.blink.break_seconds = self.blink.break_seconds.clamp(5, 600);
+
+        self.posture.interval_minutes = self.posture.interval_minutes.clamp(1, 240);
+        self.posture.break_seconds = self.posture.break_seconds.clamp(10, 900);
+
+        self.water.interval_minutes = self.water.interval_minutes.clamp(1, 240);
+        self.water.break_seconds = self.water.break_seconds.clamp(5, 300);
+
+        self.dnd.max_duration_minutes = self.dnd.max_duration_minutes.clamp(5, 180);
+        self.dnd.default_duration_minutes = self
+            .dnd
+            .default_duration_minutes
+            .clamp(1, self.dnd.max_duration_minutes);
+        if self.dnd.daily_dnd_budget_minutes > 0 {
+            self.dnd.daily_dnd_budget_minutes = self
+                .dnd
+                .daily_dnd_budget_minutes
+                .clamp(self.dnd.max_duration_minutes, 480);
+        }
+
+        self.snooze_minutes = self.snooze_minutes.clamp(1, 30);
+        self.water_goal_glasses = self.water_goal_glasses.clamp(1, 24);
+    }
+
+    pub fn reminder_config(&self, kind: ReminderKind) -> &ReminderConfig {
+        match kind {
+            ReminderKind::Blink => &self.blink,
+            ReminderKind::Posture => &self.posture,
+            ReminderKind::Water => &self.water,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveBreak {
+    pub kind: ReminderKind,
+    pub popup_style: PopupStyle,
+    pub sound_enabled: bool,
+    pub remaining_seconds: u32,
+    pub total_seconds: u32,
+    #[serde(default)]
+    pub awaiting_ack: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub tip: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DndState {
+    pub active: bool,
+    pub remaining_seconds: u32,
+    pub requested_minutes: u32,
+    pub applied_minutes: u32,
+    pub was_clamped: bool,
+    pub budget_exhausted: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyStats {
+    pub date: String,
+    pub blinks_completed: u32,
+    pub posture_completed: u32,
+    pub water_glasses: u32,
+    pub reminders_skipped: u32,
+    pub dnd_seconds_used_today: u32,
+}
+
+impl DailyStats {
+    pub fn new(date: String) -> Self {
+        Self {
+            date,
+            blinks_completed: 0,
+            posture_completed: 0,
+            water_glasses: 0,
+            reminders_skipped: 0,
+            dnd_seconds_used_today: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CountdownSet {
+    pub blink_seconds: u32,
+    pub posture_seconds: u32,
+    pub water_seconds: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSnapshot {
+    pub config: AppConfig,
+    pub countdowns: CountdownSet,
+    pub active_break: Option<ActiveBreak>,
+    pub dnd: DndState,
+    pub stats: DailyStats,
+    pub dnd_just_expired: bool,
+    #[serde(default)]
+    pub last_saved_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupAction {
+    None,
+    Show(PopupStyle),
+    Hide,
+}
+
+pub struct Engine {
+    pub config: AppConfig,
+    pub countdowns: CountdownSet,
+    pub active_break: Option<ActiveBreak>,
+    pub dnd: DndState,
+    pub stats: DailyStats,
+    pub dnd_just_expired: bool,
+    tip_cursor: usize,
+}
+
+impl Engine {
+    pub fn new(today: String) -> Self {
+        let config = AppConfig::default();
+        let countdowns = CountdownSet {
+            blink_seconds: config.blink.interval_minutes * 60,
+            posture_seconds: config.posture.interval_minutes * 60,
+            water_seconds: config.water.interval_minutes * 60,
+        };
+        Self {
+            config,
+            countdowns,
+            active_break: None,
+            dnd: DndState::default(),
+            stats: DailyStats::new(today),
+            dnd_just_expired: false,
+            tip_cursor: 0,
+        }
+    }
+
+    pub fn from_persisted(mut snapshot: EngineSnapshot, today: &str, now_unix: i64) -> Self {
+        snapshot.config.sanitize();
+        let mut engine = Self {
+            config: snapshot.config,
+            countdowns: snapshot.countdowns,
+            active_break: None, // Never boot straight into a stale popup
+            dnd: snapshot.dnd,
+            stats: snapshot.stats,
+            dnd_just_expired: false,
+            tip_cursor: 0,
+        };
+        engine.roll_day_if_needed(today);
+        engine.clamp_countdowns_to_config();
+
+        // Advance active DND by elapsed wall-clock time so DND expiry cannot be bypassed.
+        if engine.dnd.active && snapshot.last_saved_unix > 0 && now_unix > snapshot.last_saved_unix {
+            let elapsed = (now_unix - snapshot.last_saved_unix).min(u32::MAX as i64) as u32;
+            if elapsed >= engine.dnd.remaining_seconds {
+                engine.dnd.active = false;
+                engine.dnd.remaining_seconds = 0;
+            } else {
+                engine.dnd.remaining_seconds -= elapsed;
+            }
+        }
+
+        engine
+    }
+
+    pub fn snapshot(&self, now_unix: i64) -> EngineSnapshot {
+        EngineSnapshot {
+            config: self.config.clone(),
+            countdowns: self.countdowns.clone(),
+            active_break: self.active_break.clone(),
+            dnd: self.dnd.clone(),
+            stats: self.stats.clone(),
+            dnd_just_expired: self.dnd_just_expired,
+            last_saved_unix: now_unix,
+        }
+    }
+
+    pub fn roll_day_if_needed(&mut self, today: &str) {
+        if self.stats.date != today {
+            self.stats = DailyStats::new(today.to_string());
+        }
+    }
+
+    fn clamp_countdowns_to_config(&mut self) {
+        self.countdowns.blink_seconds = self
+            .countdowns
+            .blink_seconds
+            .min(self.config.blink.interval_minutes * 60)
+            .max(1);
+        self.countdowns.posture_seconds = self
+            .countdowns
+            .posture_seconds
+            .min(self.config.posture.interval_minutes * 60)
+            .max(1);
+        self.countdowns.water_seconds = self
+            .countdowns
+            .water_seconds
+            .min(self.config.water.interval_minutes * 60)
+            .max(1);
+    }
+
+    pub fn update_config(&mut self, mut new_config: AppConfig) {
+        new_config.sanitize();
+        let old_blink = self.config.blink.interval_minutes * 60;
+        let old_posture = self.config.posture.interval_minutes * 60;
+        let old_water = self.config.water.interval_minutes * 60;
+
+        let new_blink = new_config.blink.interval_minutes * 60;
+        let new_posture = new_config.posture.interval_minutes * 60;
+        let new_water = new_config.water.interval_minutes * 60;
+
+        if old_blink != new_blink {
+            self.countdowns.blink_seconds = new_blink;
+        }
+        if old_posture != new_posture {
+            self.countdowns.posture_seconds = new_posture;
+        }
+        if old_water != new_water {
+            self.countdowns.water_seconds = new_water;
+        }
+
+        // If DND is active and max cap was lowered, enforce the lower cap immediately.
+        if self.dnd.active {
+            let max_sec = new_config.dnd.max_duration_minutes * 60;
+            if self.dnd.remaining_seconds > max_sec {
+                self.dnd.remaining_seconds = max_sec;
+                self.dnd.applied_minutes = new_config.dnd.max_duration_minutes;
+                self.dnd.was_clamped = true;
+            }
+        }
+
+        self.config = new_config;
+    }
+
+    pub fn start_dnd(&mut self, requested_minutes: u32, reason: Option<String>) -> (DndState, PopupAction) {
+        let req = requested_minutes.max(1);
+        let session_cap_min = self.config.dnd.max_duration_minutes;
+
+        let mut allowed_seconds = req.min(session_cap_min) * 60;
+        let mut was_clamped = req > session_cap_min;
+        let mut budget_exhausted = false;
+
+        if self.config.dnd.daily_dnd_budget_minutes > 0 {
+            let daily_cap_sec = self.config.dnd.daily_dnd_budget_minutes * 60;
+            let remaining_budget = daily_cap_sec.saturating_sub(self.stats.dnd_seconds_used_today);
+            if remaining_budget == 0 {
+                budget_exhausted = true;
+                allowed_seconds = 0;
+            } else if allowed_seconds > remaining_budget {
+                allowed_seconds = remaining_budget;
+                was_clamped = true;
+            }
+        }
+
+        if budget_exhausted {
+            self.dnd = DndState {
+                active: false,
+                remaining_seconds: 0,
+                requested_minutes: req,
+                applied_minutes: 0,
+                was_clamped: true,
+                budget_exhausted: true,
+                reason,
+            };
+            return (self.dnd.clone(), PopupAction::None);
+        }
+
+        self.dnd_just_expired = false;
+        self.dnd = DndState {
+            active: true,
+            remaining_seconds: allowed_seconds,
+            requested_minutes: req,
+            applied_minutes: (allowed_seconds + 59) / 60,
+            was_clamped,
+            budget_exhausted: false,
+            reason,
+        };
+
+        // Dismiss active popup cleanly if user enters DND.
+        let popup_action = if let Some(active) = self.active_break.take() {
+            if self.config.dnd.catch_up_after_dnd {
+                self.set_countdown(active.kind, 0);
+            } else {
+                self.reset_countdown(active.kind);
+            }
+            PopupAction::Hide
+        } else {
+            PopupAction::None
+        };
+
+        (self.dnd.clone(), popup_action)
+    }
+
+    pub fn stop_dnd(&mut self) -> PopupAction {
+        if !self.dnd.active {
+            return PopupAction::None;
+        }
+        self.dnd.active = false;
+        self.dnd.remaining_seconds = 0;
+        self.handle_dnd_expiry()
+    }
+
+    fn handle_dnd_expiry(&mut self) -> PopupAction {
+        if self.config.dnd.catch_up_after_dnd {
+            // Stagger any overdue reminders so multiple popups never collide on expiry.
+            let mut stagger_sec = 3u32;
+            for kind in [ReminderKind::Blink, ReminderKind::Posture, ReminderKind::Water] {
+                if self.config.reminder_config(kind).enabled && self.get_countdown(kind) == 0 {
+                    self.set_countdown(kind, stagger_sec);
+                    stagger_sec += 45;
+                }
+            }
+        } else {
+            for kind in [ReminderKind::Blink, ReminderKind::Posture, ReminderKind::Water] {
+                if self.get_countdown(kind) == 0 {
+                    self.reset_countdown(kind);
+                }
+            }
+        }
+        PopupAction::None
+    }
+
+    pub fn tick_one_second(&mut self, today: &str) -> PopupAction {
+        self.roll_day_if_needed(today);
+        self.dnd_just_expired = false;
+
+        if self.config.paused {
+            return PopupAction::None;
+        }
+
+        // 1. Tick active break countdown if a popup is currently displayed.
+        if let Some(active) = &mut self.active_break {
+            if active.remaining_seconds > 1 {
+                active.remaining_seconds -= 1;
+                return PopupAction::None;
+            } else if active.remaining_seconds == 1 {
+                active.remaining_seconds = 0;
+                if self.config.require_ack {
+                    active.awaiting_ack = true;
+                    return PopupAction::None;
+                } else {
+                    let finished_kind = active.kind;
+                    self.active_break = None;
+                    self.record_completion(finished_kind);
+                    self.reset_countdown(finished_kind);
+                    return PopupAction::Hide;
+                }
+            } else {
+                if !self.config.require_ack {
+                    let finished_kind = active.kind;
+                    self.active_break = None;
+                    self.record_completion(finished_kind);
+                    self.reset_countdown(finished_kind);
+                    return PopupAction::Hide;
+                }
+                return PopupAction::None;
+            }
+        }
+
+        // 2. Tick DND countdown if active.
+        if self.dnd.active {
+            self.stats.dnd_seconds_used_today = self.stats.dnd_seconds_used_today.saturating_add(1);
+
+            // Tick background timers down toward 0 (overdue) without popping up during DND.
+            for kind in [ReminderKind::Blink, ReminderKind::Posture, ReminderKind::Water] {
+                if self.config.reminder_config(kind).enabled {
+                    let current = self.get_countdown(kind);
+                    if current > 0 {
+                        self.set_countdown(kind, current - 1);
+                    }
+                }
+            }
+
+            if self.dnd.remaining_seconds > 1 {
+                self.dnd.remaining_seconds -= 1;
+            } else {
+                self.dnd.active = false;
+                self.dnd.remaining_seconds = 0;
+                self.dnd_just_expired = true;
+                self.handle_dnd_expiry();
+            }
+
+            return PopupAction::None;
+        }
+
+        // 3. Normal mode: tick enabled reminders and trigger at most one at a time.
+        let mut triggered: Option<ReminderKind> = None;
+        for kind in [ReminderKind::Posture, ReminderKind::Blink, ReminderKind::Water] {
+            if !self.config.reminder_config(kind).enabled {
+                continue;
+            }
+            let current = self.get_countdown(kind);
+            if current > 1 {
+                self.set_countdown(kind, current - 1);
+            } else if triggered.is_none() {
+                self.set_countdown(kind, 0);
+                triggered = Some(kind);
+            } else {
+                // Stagger collision by 45 seconds so two popups don't collide.
+                self.set_countdown(kind, 45);
+            }
+        }
+
+        if let Some(kind) = triggered {
+            let style = self.open_break(kind);
+            return PopupAction::Show(style);
+        }
+
+        PopupAction::None
+    }
+
+    pub fn trigger_now(&mut self, kind: ReminderKind) -> PopupAction {
+        let style = self.open_break(kind);
+        PopupAction::Show(style)
+    }
+
+    pub fn complete_active_break(&mut self) -> PopupAction {
+        if let Some(active) = self.active_break.take() {
+            self.record_completion(active.kind);
+            self.reset_countdown(active.kind);
+            return PopupAction::Hide;
+        }
+        PopupAction::None
+    }
+
+    pub fn skip_active_break(&mut self) -> PopupAction {
+        if let Some(active) = self.active_break.take() {
+            self.stats.reminders_skipped += 1;
+            self.reset_countdown(active.kind);
+            return PopupAction::Hide;
+        }
+        PopupAction::None
+    }
+
+    pub fn snooze_active_break(&mut self) -> PopupAction {
+        if let Some(active) = self.active_break.take() {
+            self.set_countdown(active.kind, self.config.snooze_minutes * 60);
+            return PopupAction::Hide;
+        }
+        PopupAction::None
+    }
+
+    pub fn log_water_glass(&mut self, today: &str) {
+        self.roll_day_if_needed(today);
+        self.stats.water_glasses += 1;
+        // Also reset water timer so you don't immediately get reminded after drinking.
+        self.reset_countdown(ReminderKind::Water);
+    }
+
+    pub fn toggle_pause(&mut self) -> PopupAction {
+        self.config.paused = !self.config.paused;
+        if self.config.paused && self.active_break.is_some() {
+            if let Some(active) = self.active_break.take() {
+                self.reset_countdown(active.kind);
+            }
+            return PopupAction::Hide;
+        }
+        PopupAction::None
+    }
+
+    fn open_break(&mut self, kind: ReminderKind) -> PopupStyle {
+        let cfg = self.config.reminder_config(kind).clone();
+        let (title, subtitle, tip) = self.build_prompt(kind);
+        self.active_break = Some(ActiveBreak {
+            kind,
+            popup_style: cfg.popup_style,
+            sound_enabled: cfg.sound_enabled,
+            remaining_seconds: cfg.break_seconds,
+            total_seconds: cfg.break_seconds,
+            awaiting_ack: false,
+            title,
+            subtitle,
+            tip,
+        });
+        cfg.popup_style
+    }
+
+    fn build_prompt(&mut self, kind: ReminderKind) -> (String, String, String) {
+        self.tip_cursor = self.tip_cursor.wrapping_add(1);
+        match kind {
+            ReminderKind::Blink => {
+                let tips = [
+                    "Blink slowly 10 times to refresh your tear film, then look 20 ft away.",
+                    "Rest your gaze on something distant across the room and breathe softly.",
+                    "Close your eyelids gently for 10 seconds without squinting.",
+                ];
+                (
+                    "Blink & Rest Your Eyes".to_string(),
+                    "20-20-20 dry-eye relief".to_string(),
+                    tips[self.tip_cursor % tips.len()].to_string(),
+                )
+            }
+            ReminderKind::Posture => {
+                let tips = [
+                    "Stand up, roll your shoulders back 10 times, and gently arch your lower back.",
+                    "Stand tall, tuck your chin slightly, and take 20 slow steps away from your desk.",
+                    "Stand and reach both arms overhead for 15 seconds to decompress your spine.",
+                ];
+                (
+                    "Stand Up & Stretch Your Back".to_string(),
+                    "Posture & spinal reset".to_string(),
+                    tips[self.tip_cursor % tips.len()].to_string(),
+                )
+            }
+            ReminderKind::Water => {
+                let tips = [
+                    "Take a few slow sips of water — hydration also protects your eyes and spinal discs.",
+                    "Drink half a glass of water now and relax your jaw and shoulders.",
+                ];
+                (
+                    "Hydration Break".to_string(),
+                    "Time to drink water".to_string(),
+                    tips[self.tip_cursor % tips.len()].to_string(),
+                )
+            }
+        }
+    }
+
+    fn record_completion(&mut self, kind: ReminderKind) {
+        match kind {
+            ReminderKind::Blink => self.stats.blinks_completed += 1,
+            ReminderKind::Posture => self.stats.posture_completed += 1,
+            ReminderKind::Water => self.stats.water_glasses += 1,
+        }
+    }
+
+    fn get_countdown(&self, kind: ReminderKind) -> u32 {
+        match kind {
+            ReminderKind::Blink => self.countdowns.blink_seconds,
+            ReminderKind::Posture => self.countdowns.posture_seconds,
+            ReminderKind::Water => self.countdowns.water_seconds,
+        }
+    }
+
+    fn set_countdown(&mut self, kind: ReminderKind, seconds: u32) {
+        match kind {
+            ReminderKind::Blink => self.countdowns.blink_seconds = seconds,
+            ReminderKind::Posture => self.countdowns.posture_seconds = seconds,
+            ReminderKind::Water => self.countdowns.water_seconds = seconds,
+        }
+    }
+
+    fn reset_countdown(&mut self, kind: ReminderKind) {
+        let secs = self.config.reminder_config(kind).interval_minutes * 60;
+        self.set_countdown(kind, secs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dnd_clamps_to_max_duration_cap() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.dnd.max_duration_minutes = 45;
+
+        let (dnd, _) = engine.start_dnd(120, Some("Deep focus".to_string()));
+        assert!(dnd.active);
+        assert!(dnd.was_clamped);
+        assert_eq!(dnd.applied_minutes, 45);
+        assert_eq!(dnd.remaining_seconds, 45 * 60);
+    }
+
+    #[test]
+    fn dnd_auto_expires_and_staggers_overdue_reminders() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.countdowns.blink_seconds = 5;
+        engine.countdowns.posture_seconds = 8;
+        engine.countdowns.water_seconds = 100;
+
+        engine.start_dnd(1, None);
+        // Force short DND remaining for test
+        engine.dnd.remaining_seconds = 10;
+
+        for _ in 0..10 {
+            let action = engine.tick_one_second("2026-12-02");
+            assert_eq!(action, PopupAction::None);
+        }
+
+        assert!(!engine.dnd.active);
+        assert!(engine.dnd_just_expired);
+        // Blink & Posture became overdue during DND and should now be staggered (3s and 48s)
+        assert_eq!(engine.countdowns.blink_seconds, 3);
+        assert_eq!(engine.countdowns.posture_seconds, 48);
+        assert_eq!(engine.countdowns.water_seconds, 90);
+    }
+
+    #[test]
+    fn dnd_respects_daily_budget_exhaustion() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.dnd.max_duration_minutes = 60;
+        engine.config.dnd.daily_dnd_budget_minutes = 60;
+        engine.stats.dnd_seconds_used_today = 60 * 60;
+
+        let (dnd, _) = engine.start_dnd(15, None);
+        assert!(!dnd.active);
+        assert!(dnd.budget_exhausted);
+    }
+
+    #[test]
+    fn simultaneous_timers_stagger_instead_of_colliding() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.countdowns.blink_seconds = 1;
+        engine.countdowns.posture_seconds = 1;
+        engine.countdowns.water_seconds = 1;
+
+        let action = engine.tick_one_second("2026-12-02");
+        assert!(matches!(action, PopupAction::Show(_)));
+        assert_eq!(engine.active_break.as_ref().unwrap().kind, ReminderKind::Posture);
+        assert_eq!(engine.countdowns.blink_seconds, 45);
+        assert_eq!(engine.countdowns.water_seconds, 45);
+    }
+
+    #[test]
+    fn daily_stats_reset_on_new_date() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.log_water_glass("2026-12-02");
+        assert_eq!(engine.stats.water_glasses, 1);
+
+        engine.tick_one_second("2026-12-03");
+        assert_eq!(engine.stats.date, "2026-12-03");
+        assert_eq!(engine.stats.water_glasses, 0);
+        assert_eq!(engine.stats.dnd_seconds_used_today, 0);
+    }
+
+    #[test]
+    fn persisted_countdowns_resume_across_restarts() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.countdowns.blink_seconds = 412;
+        engine.countdowns.posture_seconds = 1900;
+        engine.countdowns.water_seconds = 850;
+        engine.start_dnd(10, None);
+
+        let saved = engine.snapshot(1000);
+        // Reopen 120 seconds later on the same day
+        let restored = Engine::from_persisted(saved, "2026-12-02", 1120);
+        assert_eq!(restored.countdowns.blink_seconds, 412);
+        assert_eq!(restored.countdowns.posture_seconds, 1900);
+        assert_eq!(restored.countdowns.water_seconds, 850);
+        assert!(restored.dnd.active);
+        assert_eq!(restored.dnd.remaining_seconds, 600 - 120);
+    }
+
+    #[test]
+    fn popup_waits_for_ack_by_default_and_does_not_auto_reset() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.blink.break_seconds = 5;
+        engine.countdowns.blink_seconds = 1;
+
+        let action = engine.tick_one_second("2026-12-02");
+        assert!(matches!(action, PopupAction::Show(_)));
+
+        // Tick through all 5 break seconds plus extra idle seconds
+        for _ in 0..10 {
+            let act = engine.tick_one_second("2026-12-02");
+            assert_eq!(act, PopupAction::None);
+        }
+
+        let active = engine.active_break.as_ref().expect("popup must stay open");
+        assert!(active.awaiting_ack);
+        assert_eq!(active.remaining_seconds, 0);
+        assert_eq!(engine.stats.blinks_completed, 0);
+
+        // Only after user confirms Done does it close, record, and reset the timer
+        let close_action = engine.complete_active_break();
+        assert_eq!(close_action, PopupAction::Hide);
+        assert!(engine.active_break.is_none());
+        assert_eq!(engine.stats.blinks_completed, 1);
+        assert_eq!(engine.countdowns.blink_seconds, 20 * 60);
+    }
+
+    #[test]
+    fn popup_auto_closes_when_require_ack_disabled() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.require_ack = false;
+        engine.config.blink.break_seconds = 5;
+        engine.countdowns.blink_seconds = 1;
+
+        assert!(matches!(
+            engine.tick_one_second("2026-12-02"),
+            PopupAction::Show(_)
+        ));
+        for _ in 0..4 {
+            assert_eq!(engine.tick_one_second("2026-12-02"), PopupAction::None);
+        }
+        assert_eq!(engine.tick_one_second("2026-12-02"), PopupAction::Hide);
+        assert!(engine.active_break.is_none());
+        assert_eq!(engine.stats.blinks_completed, 1);
+    }
+}
