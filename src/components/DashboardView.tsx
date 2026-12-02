@@ -45,10 +45,18 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
   const [dndNotice, setDndNotice] = useState<string>("");
   const [autostartOn, setAutostartOn] = useState<boolean>(false);
   const [statusNote, setStatusNote] = useState<string>("");
+  const [idleResetNotice, setIdleResetNotice] = useState<boolean>(false);
 
   useEffect(() => {
     setDraft(snapshot.config);
   }, [snapshot.config]);
+
+  useEffect(() => {
+    if (!snapshot.idle.justReturnedWithReset) return;
+    setIdleResetNotice(true);
+    const timer = setTimeout(() => setIdleResetNotice(false), 6000);
+    return () => clearTimeout(timer);
+  }, [snapshot.idle.justReturnedWithReset]);
 
   useEffect(() => {
     void getAutostartEnabled().then(setAutostartOn);
@@ -133,9 +141,11 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
 
   const statusText = snapshot.config.paused
     ? "Timers paused"
-    : snapshot.dnd.active
-      ? `DND active (${formatMmSs(snapshot.dnd.remainingSeconds)} left)`
-      : "Running in background";
+    : snapshot.idle.isIdle
+      ? "Idle — timers paused"
+      : snapshot.dnd.active
+        ? `DND active (${formatMmSs(snapshot.dnd.remainingSeconds)} left)`
+        : "Running in background";
 
   return (
     <div className="app-shell">
@@ -156,6 +166,12 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
       </header>
 
       {/* Active Break Banner (visible if popup is open / waiting for confirmation) */}
+      {idleResetNotice && (
+        <div className="notice-bar">
+          Welcome back — eye &amp; posture timers reset after your break away.
+        </div>
+      )}
+
       {snapshot.activeBreak && (
         <section className="panel active-break-bar">
           <div>
@@ -459,6 +475,79 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
                 }
               />
             </label>
+
+            <label className="kv-row">
+              <span>Pause timers when idle</span>
+              <input
+                type="checkbox"
+                checked={draft.idle.enabled}
+                onChange={(e) =>
+                  void applyConfig({
+                    ...draft,
+                    idle: {
+                      ...draft.idle,
+                      enabled: e.target.checked,
+                    },
+                  })
+                }
+              />
+            </label>
+
+            {draft.idle.enabled && (
+              <>
+                <label className="kv-row">
+                  <span>Pause after idle (minutes)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    className="input-num"
+                    value={draft.idle.pauseAfterMinutes}
+                    onChange={(e) => {
+                      const pauseMin = Math.max(
+                        1,
+                        Math.min(30, Number(e.target.value) || 3),
+                      );
+                      void applyConfig({
+                        ...draft,
+                        idle: {
+                          ...draft.idle,
+                          pauseAfterMinutes: pauseMin,
+                          resetAfterMinutes: Math.max(
+                            pauseMin,
+                            draft.idle.resetAfterMinutes,
+                          ),
+                        },
+                      });
+                    }}
+                  />
+                </label>
+
+                <label className="kv-row">
+                  <span>Reset eye &amp; back timers after (minutes)</span>
+                  <input
+                    type="number"
+                    min={draft.idle.pauseAfterMinutes}
+                    max={60}
+                    className="input-num"
+                    value={draft.idle.resetAfterMinutes}
+                    onChange={(e) => {
+                      const resetMin = Math.max(
+                        draft.idle.pauseAfterMinutes,
+                        Math.min(60, Number(e.target.value) || 5),
+                      );
+                      void applyConfig({
+                        ...draft,
+                        idle: {
+                          ...draft.idle,
+                          resetAfterMinutes: resetMin,
+                        },
+                      });
+                    }}
+                  />
+                </label>
+              </>
+            )}
 
             <label className="kv-row">
               <span>Keep popup open until confirmed</span>

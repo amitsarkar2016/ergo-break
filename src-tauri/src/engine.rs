@@ -44,11 +44,31 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IdleConfig {
+    pub enabled: bool,
+    pub pause_after_minutes: u32,
+    pub reset_after_minutes: u32,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pause_after_minutes: 3,
+            reset_after_minutes: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub blink: ReminderConfig,
     pub posture: ReminderConfig,
     pub water: ReminderConfig,
     pub dnd: DndConfig,
+    #[serde(default)]
+    pub idle: IdleConfig,
     pub snooze_minutes: u32,
     pub water_goal_glasses: u32,
     pub paused: bool,
@@ -89,6 +109,7 @@ impl Default for AppConfig {
                 daily_dnd_budget_minutes: 120,
                 catch_up_after_dnd: true,
             },
+            idle: IdleConfig::default(),
             snooze_minutes: 5,
             water_goal_glasses: 8,
             paused: false,
@@ -120,6 +141,12 @@ impl AppConfig {
                 .daily_dnd_budget_minutes
                 .clamp(self.dnd.max_duration_minutes, 480);
         }
+
+        self.idle.pause_after_minutes = self.idle.pause_after_minutes.clamp(1, 30);
+        self.idle.reset_after_minutes = self
+            .idle
+            .reset_after_minutes
+            .clamp(self.idle.pause_after_minutes, 60);
 
         self.snooze_minutes = self.snooze_minutes.clamp(1, 30);
         self.water_goal_glasses = self.water_goal_glasses.clamp(1, 24);
@@ -193,6 +220,14 @@ pub struct CountdownSet {
     pub water_seconds: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleState {
+    pub is_idle: bool,
+    pub idle_seconds: u32,
+    pub just_returned_with_reset: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSnapshot {
@@ -200,6 +235,8 @@ pub struct EngineSnapshot {
     pub countdowns: CountdownSet,
     pub active_break: Option<ActiveBreak>,
     pub dnd: DndState,
+    #[serde(default)]
+    pub idle: IdleState,
     pub stats: DailyStats,
     pub dnd_just_expired: bool,
     #[serde(default)]
@@ -218,8 +255,10 @@ pub struct Engine {
     pub countdowns: CountdownSet,
     pub active_break: Option<ActiveBreak>,
     pub dnd: DndState,
+    pub idle: IdleState,
     pub stats: DailyStats,
     pub dnd_just_expired: bool,
+    idle_reset_applied: bool,
     tip_cursor: usize,
 }
 
@@ -236,8 +275,10 @@ impl Engine {
             countdowns,
             active_break: None,
             dnd: DndState::default(),
+            idle: IdleState::default(),
             stats: DailyStats::new(today),
             dnd_just_expired: false,
+            idle_reset_applied: false,
             tip_cursor: 0,
         }
     }
@@ -249,8 +290,10 @@ impl Engine {
             countdowns: snapshot.countdowns,
             active_break: None, // Never boot straight into a stale popup
             dnd: snapshot.dnd,
+            idle: IdleState::default(),
             stats: snapshot.stats,
             dnd_just_expired: false,
+            idle_reset_applied: false,
             tip_cursor: 0,
         };
         engine.roll_day_if_needed(today);
@@ -276,6 +319,7 @@ impl Engine {
             countdowns: self.countdowns.clone(),
             active_break: self.active_break.clone(),
             dnd: self.dnd.clone(),
+            idle: self.idle.clone(),
             stats: self.stats.clone(),
             dnd_just_expired: self.dnd_just_expired,
             last_saved_unix: now_unix,
@@ -427,12 +471,69 @@ impl Engine {
         PopupAction::None
     }
 
+    #[allow(dead_code)]
     pub fn tick_one_second(&mut self, today: &str) -> PopupAction {
+        self.tick_one_second_with_idle(today, 0)
+    }
+
+    pub fn tick_one_second_with_idle(&mut self, today: &str, idle_seconds: u32) -> PopupAction {
         self.roll_day_if_needed(today);
         self.dnd_just_expired = false;
+        self.idle.just_returned_with_reset = false;
 
         if self.config.paused {
+            self.idle.is_idle = false;
+            self.idle.idle_seconds = 0;
+            self.idle_reset_applied = false;
             return PopupAction::None;
+        }
+
+        if self.config.idle.enabled {
+            let pause_threshold = self.config.idle.pause_after_minutes * 60;
+            let reset_threshold = self.config.idle.reset_after_minutes * 60;
+
+            if idle_seconds >= pause_threshold {
+                self.idle.is_idle = true;
+                self.idle.idle_seconds = idle_seconds;
+
+                // DND still counts down while away so DND caps remain accurate.
+                if self.dnd.active {
+                    self.stats.dnd_seconds_used_today =
+                        self.stats.dnd_seconds_used_today.saturating_add(1);
+                    if self.dnd.remaining_seconds > 1 {
+                        self.dnd.remaining_seconds -= 1;
+                    } else {
+                        self.dnd.active = false;
+                        self.dnd.remaining_seconds = 0;
+                        self.dnd_just_expired = true;
+                    }
+                }
+
+                if idle_seconds >= reset_threshold && !self.idle_reset_applied {
+                    self.idle_reset_applied = true;
+                    self.reset_countdown(ReminderKind::Blink);
+                    self.reset_countdown(ReminderKind::Posture);
+                    if let Some(active) = &self.active_break {
+                        if matches!(active.kind, ReminderKind::Blink | ReminderKind::Posture) {
+                            self.active_break = None;
+                            return PopupAction::Hide;
+                        }
+                    }
+                }
+
+                return PopupAction::None;
+            } else if self.idle.is_idle {
+                self.idle.is_idle = false;
+                self.idle.idle_seconds = 0;
+                if self.idle_reset_applied {
+                    self.idle.just_returned_with_reset = true;
+                    self.idle_reset_applied = false;
+                }
+            }
+        } else {
+            self.idle.is_idle = false;
+            self.idle.idle_seconds = 0;
+            self.idle_reset_applied = false;
         }
 
         // 1. Tick active break countdown if a popup is currently displayed.
@@ -794,5 +895,38 @@ mod tests {
         assert_eq!(engine.tick_one_second("2026-12-02"), PopupAction::Hide);
         assert!(engine.active_break.is_none());
         assert_eq!(engine.stats.blinks_completed, 1);
+    }
+
+    #[test]
+    fn idle_pauses_timers_and_resets_eye_and_back_after_threshold() {
+        let mut engine = Engine::new("2026-12-02".to_string());
+        engine.config.idle.enabled = true;
+        engine.config.idle.pause_after_minutes = 3;
+        engine.config.idle.reset_after_minutes = 5;
+
+        engine.countdowns.blink_seconds = 100;
+        engine.countdowns.posture_seconds = 200;
+        engine.countdowns.water_seconds = 300;
+        engine.start_dnd(1, None);
+
+        // Idle for 3 minutes: timers pause, DND still ticks
+        let act = engine.tick_one_second_with_idle("2026-12-02", 180);
+        assert_eq!(act, PopupAction::None);
+        assert!(engine.idle.is_idle);
+        assert_eq!(engine.countdowns.blink_seconds, 100);
+        assert_eq!(engine.countdowns.posture_seconds, 200);
+        assert_eq!(engine.countdowns.water_seconds, 300);
+        assert_eq!(engine.dnd.remaining_seconds, 59);
+
+        // Idle for 5 minutes: blink and posture reset, water stays paused
+        engine.tick_one_second_with_idle("2026-12-02", 300);
+        assert_eq!(engine.countdowns.blink_seconds, 20 * 60);
+        assert_eq!(engine.countdowns.posture_seconds, 45 * 60);
+        assert_eq!(engine.countdowns.water_seconds, 300);
+
+        // User returns: idle clears and just_returned_with_reset fires
+        engine.tick_one_second_with_idle("2026-12-02", 0);
+        assert!(!engine.idle.is_idle);
+        assert!(engine.idle.just_returned_with_reset);
     }
 }

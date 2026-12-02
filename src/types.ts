@@ -17,11 +17,24 @@ export interface DndConfig {
   catchUpAfterDnd: boolean;
 }
 
+export interface IdleConfig {
+  enabled: boolean;
+  pauseAfterMinutes: number;
+  resetAfterMinutes: number;
+}
+
+export interface IdleState {
+  isIdle: boolean;
+  idleSeconds: number;
+  justReturnedWithReset: boolean;
+}
+
 export interface AppConfig {
   blink: ReminderConfig;
   posture: ReminderConfig;
   water: ReminderConfig;
   dnd: DndConfig;
+  idle: IdleConfig;
   snoozeMinutes: number;
   waterGoalGlasses: number;
   paused: boolean;
@@ -71,6 +84,7 @@ export interface EngineSnapshot {
   countdowns: CountdownSet;
   activeBreak: ActiveBreak | null;
   dnd: DndState;
+  idle: IdleState;
   stats: DailyStats;
   dndJustExpired: boolean;
 }

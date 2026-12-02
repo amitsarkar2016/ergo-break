@@ -1,4 +1,5 @@
 mod engine;
+mod idle;
 
 use std::fs;
 use std::path::PathBuf;
@@ -71,6 +72,8 @@ fn update_tray_tooltip(app: &AppHandle, snapshot: &EngineSnapshot) {
             }
         } else if snapshot.config.paused {
             "ErgoBreak — Paused".to_string()
+        } else if snapshot.idle.is_idle {
+            "ErgoBreak — Idle (timers paused)".to_string()
         } else if snapshot.dnd.active {
             format!(
                 "ErgoBreak — DND active ({} left)",
@@ -434,10 +437,11 @@ pub fn run() {
                 let mut save_counter = 0u32;
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
+                    let idle_secs = idle::system_idle_seconds();
                     let runtime = handle.state::<AppRuntime>();
                     let (action, snapshot) = {
                         let mut eng = runtime.engine.lock().unwrap();
-                        let action = eng.tick_one_second(&today_string());
+                        let action = eng.tick_one_second_with_idle(&today_string(), idle_secs);
                         (action, eng.snapshot(now_unix()))
                     };
                     apply_popup_action(&handle, action);

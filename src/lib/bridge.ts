@@ -48,6 +48,11 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
       dailyDndBudgetMinutes: 120,
       catchUpAfterDnd: true,
     },
+    idle: {
+      enabled: true,
+      pauseAfterMinutes: 3,
+      resetAfterMinutes: 5,
+    },
     snoozeMinutes: 5,
     waterGoalGlasses: 8,
     paused: false,
@@ -68,6 +73,11 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
     wasClamped: false,
     budgetExhausted: false,
     reason: null,
+  },
+  idle: {
+    isIdle: false,
+    idleSeconds: 0,
+    justReturnedWithReset: false,
   },
   stats: {
     date: new Date().toISOString().slice(0, 10),
