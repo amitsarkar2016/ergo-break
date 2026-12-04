@@ -71,6 +71,27 @@ npm run build
 - `src-tauri/src/lib.rs` — Tauri runtime, system tray, global shortcuts, multi-window management, and autostart/single-instance setup
 - `src-tauri/icons/` — App icons and Windows NSIS/WiX installer artwork
 
+## Download & Windows SmartScreen
+
+Pre-built Windows and macOS installers are available on the [GitHub Releases](https://github.com/amitsarkar2016/ergo-break/releases) page. Every release binary is compiled transparently from source by [GitHub Actions](.github/workflows/release.yml) without manual local builds.
+
+Until SignPath Foundation open-source code signing is active on release builds, Windows Defender SmartScreen may display an **"Unknown publisher"** warning when launching the installer for the first time. After verifying that the release checksums/run match the GitHub Actions workflow on this repository, click **More info** and then **Run anyway** to proceed.
+
+## Privacy Policy
+
+ErgoBreak runs 100% locally on your device:
+
+- **Zero Telemetry or Tracking**: ErgoBreak collects no telemetry, analytics, crash reports, usage metrics, or personal data.
+- **Local-Only Storage**: Settings and rolling 30-day habit history are stored exclusively as JSON files in your local operating system's app data directory and never leave your machine.
+- **Update Checks Only**: The only outbound network request made by the application is an HTTPS check to GitHub Releases (`https://github.com/amitsarkar2016/ergo-break/releases/latest/download/latest.json`) to check for new versions.
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers, Maintainers & Approvers**: Amit Sarkar ([@amitsarkar2016](https://github.com/amitsarkar2016))
+- **Build Integrity**: Official binaries are built exclusively on GitHub-hosted runners directly from the `main` branch (and release tags on `main`).
+
 ## Contributing
 
 Contributions, bug reports, and forks are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.

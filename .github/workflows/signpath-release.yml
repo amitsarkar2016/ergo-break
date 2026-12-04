@@ -1,0 +1,90 @@
+# SignPath Foundation OSS Code Signing Release Workflow
+#
+# NOTE: This workflow is intended to run once SignPath Foundation approves the
+# ErgoBreak open-source project and the following repository secret/variables are
+# configured in GitHub Settings -> Secrets and variables -> Actions:
+#   - Secret:   SIGNPATH_API_TOKEN
+#   - Variable: SIGNPATH_ORGANIZATION_ID
+#   - Variable: SIGNPATH_PROJECT_SLUG
+#   - Variable: SIGNPATH_SIGNING_POLICY_SLUG
+
+name: SignPath Signed Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag or git ref to build (e.g. v0.3.0; defaults to current ref)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-and-sign:
+    name: Build & Submit to SignPath (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build unsigned Windows installers and binary
+        run: npm run tauri build
+
+      - name: Stage unsigned Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path unsigned-artifacts | Out-Null
+          Copy-Item -Path "src-tauri/target/release/ergo-break.exe" -Destination "unsigned-artifacts/" -ErrorAction Stop
+          Copy-Item -Path "src-tauri/target/release/bundle/nsis/ErgoBreak_*_x64-setup.exe" -Destination "unsigned-artifacts/" -ErrorAction Stop
+          Copy-Item -Path "src-tauri/target/release/bundle/msi/ErgoBreak_*_x64_en-US.msi" -Destination "unsigned-artifacts/" -ErrorAction Stop
+          Get-ChildItem unsigned-artifacts
+
+      - name: Upload unsigned Windows artifacts
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-artifacts
+          path: unsigned-artifacts/
+          if-no-files-found: error
+
+      - name: Submit signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-artifacts
+
+      - name: Upload signed Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows-artifacts
+          path: signed-artifacts/
+          if-no-files-found: error
