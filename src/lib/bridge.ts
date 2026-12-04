@@ -66,7 +66,7 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
     snoozeMinutes: 5,
     waterGoalGlasses: 8,
     paused: false,
-    startMinimized: false,
+    startMinimized: true,
     requireAck: true,
     preBreakWarningSeconds: 10,
     soundVolume: 0.7,

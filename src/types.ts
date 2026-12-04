@@ -123,6 +123,28 @@ export interface EngineSnapshot {
   dndJustExpired: boolean;
 }
 
+export type UpdaterStatus =
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "error";
+
+export interface AvailableUpdateInfo {
+  version: string;
+  currentVersion: string;
+  body: string | null;
+  date: string | null;
+}
+
+export interface UpdateDownloadProgress {
+  downloadedBytes: number;
+  contentLength: number | null;
+  percent: number | null;
+}
+
 export function formatMmSs(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
   const hrs = Math.floor(safe / 3600);

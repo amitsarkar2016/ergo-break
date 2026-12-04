@@ -16,7 +16,7 @@ use history::{DailyRecord, HistoryStore};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WindowEvent};
-use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct AppRuntime {
@@ -405,6 +405,8 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -429,7 +431,11 @@ pub fn run() {
             let start_hidden = initial_snapshot.config.start_minimized
                 || std::env::args().any(|arg| arg == "--minimized");
 
+            let is_first_run = !state_path.exists();
             save_snapshot(&state_path, &initial_snapshot);
+            if is_first_run {
+                let _ = app.autolaunch().enable();
+            }
 
             app.manage(AppRuntime {
                 engine: Mutex::new(engine),
@@ -446,6 +452,8 @@ pub fn run() {
 
             // Build system tray menu
             let open_item = MenuItemBuilder::with_id("open", "Open Dashboard").build(app)?;
+            let check_updates_item =
+                MenuItemBuilder::with_id("check_updates", "Check for Updates").build(app)?;
             let dnd15_item = MenuItemBuilder::with_id("dnd_15", "DND — 15 minutes").build(app)?;
             let dnd30_item = MenuItemBuilder::with_id("dnd_30", "DND — 30 minutes").build(app)?;
             let dnd_max_item =
@@ -461,6 +469,7 @@ pub fn run() {
             let tray_menu = MenuBuilder::new(app)
                 .items(&[
                     &open_item,
+                    &check_updates_item,
                     &sep1,
                     &dnd15_item,
                     &dnd30_item,
@@ -490,6 +499,12 @@ pub fn run() {
                     match event.id().as_ref() {
                         "open" => {
                             show_main_window(app);
+                        }
+                        "check_updates" => {
+                            show_main_window(app);
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.emit("check-for-updates", ());
+                            }
                         }
                         "dnd_15" | "dnd_30" | "dnd_max" => {
                             let mins = match event.id().as_ref() {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   completeBreak,
   delayWarning,
@@ -15,12 +15,23 @@ import {
 } from "../lib/bridge";
 import { playGentleChime } from "../lib/sound";
 import {
+  checkForAppUpdate,
+  dismissPendingUpdate,
+  FALLBACK_APP_VERSION,
+  getAppVersion,
+  installPendingUpdate,
+  subscribeCheckForUpdates,
+} from "../lib/updater";
+import {
   formatMmSs,
   type AppConfig,
+  type AvailableUpdateInfo,
   type EngineSnapshot,
   type PopupStyle,
   type ReminderConfig,
   type ReminderKind,
+  type UpdateDownloadProgress,
+  type UpdaterStatus,
 } from "../types";
 import { HistoryView } from "./HistoryView";
 
@@ -56,6 +67,42 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
   const [autostartOn, setAutostartOn] = useState<boolean>(false);
   const [statusNote, setStatusNote] = useState<string>("");
   const [idleResetNotice, setIdleResetNotice] = useState<boolean>(false);
+  const [appVersion, setAppVersion] = useState<string>(FALLBACK_APP_VERSION);
+  const [updateStatus, setUpdateStatus] = useState<UpdaterStatus>("idle");
+  const [availableUpdate, setAvailableUpdate] =
+    useState<AvailableUpdateInfo | null>(null);
+  const [downloadProgress, setDownloadProgress] =
+    useState<UpdateDownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string>("");
+  const [bannerDismissed, setBannerDismissed] = useState<boolean>(false);
+  const updateBusyRef = useRef<boolean>(false);
+
+  const runUpdateCheck = useCallback(async (silent: boolean) => {
+    if (updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    if (!silent) {
+      setUpdateStatus("checking");
+      setUpdateError("");
+    }
+    try {
+      const result = await checkForAppUpdate({ silent });
+      if (result.available && result.info) {
+        setAvailableUpdate(result.info);
+        setBannerDismissed(false);
+        setUpdateStatus("available");
+        setUpdateError("");
+      } else if (result.error) {
+        setUpdateError(result.error);
+        setUpdateStatus("error");
+      } else if (!silent) {
+        setAvailableUpdate(null);
+        setUpdateStatus("up-to-date");
+        setUpdateError("");
+      }
+    } finally {
+      updateBusyRef.current = false;
+    }
+  }, []);
 
   useEffect(() => {
     setDraft(snapshot.config);
@@ -70,7 +117,36 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
 
   useEffect(() => {
     void getAutostartEnabled().then(setAutostartOn);
+    void getAppVersion().then(setAppVersion);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    const startupTimer = setTimeout(() => {
+      if (active) void runUpdateCheck(true);
+    }, 6000);
+
+    void subscribeCheckForUpdates(() => {
+      if (!active) return;
+      setActiveTab("dashboard");
+      setBannerDismissed(false);
+      void runUpdateCheck(false);
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      clearTimeout(startupTimer);
+      if (unlisten) unlisten();
+    };
+  }, [runUpdateCheck]);
 
   const flashSaved = (text = "Saved") => {
     setStatusNote(text);
@@ -131,6 +207,33 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
     setDndNotice("");
   };
 
+  const handleInstallUpdate = async () => {
+    if (updateBusyRef.current || !availableUpdate) return;
+    updateBusyRef.current = true;
+    setUpdateError("");
+    setDownloadProgress(null);
+    try {
+      await installPendingUpdate(
+        (progress) => setDownloadProgress(progress),
+        (phase) => setUpdateStatus(phase),
+      );
+    } catch (err) {
+      setUpdateStatus("error");
+      setUpdateError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : "Could not install update",
+      );
+    } finally {
+      updateBusyRef.current = false;
+    }
+  };
+
+  const handleDismissUpdate = () => {
+    setBannerDismissed(true);
+    void dismissPendingUpdate();
+  };
+
   const updateWorkTime = (
     boundary: "start" | "end",
     rawTime: string,
@@ -178,6 +281,35 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
           : "Running in background";
 
   const volumePercent = Math.round((draft.soundVolume ?? 0.7) * 100);
+  const isUpdating =
+    updateStatus === "downloading" || updateStatus === "installing";
+  const isCheckingUpdates = updateStatus === "checking";
+
+  const updateStatusLabel =
+    updateStatus === "checking"
+      ? "Checking..."
+      : updateStatus === "up-to-date"
+        ? "Up to date"
+        : updateStatus === "available"
+          ? `Update available: v${availableUpdate?.version ?? ""}`
+          : updateStatus === "downloading"
+            ? downloadProgress?.percent != null
+              ? `Downloading... ${downloadProgress.percent}%`
+              : "Downloading..."
+            : updateStatus === "installing"
+              ? "Installing & restarting..."
+              : updateStatus === "error"
+                ? updateError || "Could not check for updates"
+                : "Checks automatically on startup";
+
+  const updateStatusTone =
+    updateStatus === "available" ||
+    updateStatus === "up-to-date" ||
+    isUpdating
+      ? "is-accent"
+      : updateStatus === "error"
+        ? "is-warn"
+        : "";
 
   return (
     <div className="app-shell">
@@ -217,6 +349,77 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
           </button>
         </div>
       </header>
+
+      {availableUpdate && !bannerDismissed && (
+        <section className="panel update-banner" aria-label="Software update">
+          <div className="update-banner-copy">
+            <div className="update-banner-head">
+              <strong>Update available</strong>
+              <span className="update-version-tag">
+                v{availableUpdate.version}
+              </span>
+              <span className="muted-caption">
+                (current v{availableUpdate.currentVersion})
+              </span>
+            </div>
+            <p className="update-notes">
+              {availableUpdate.body?.trim() ||
+                "A new release of ErgoBreak is ready to install."}
+            </p>
+            {isUpdating && (
+              <div className="update-progress-wrap">
+                <div className="meter-track update-progress-track">
+                  <div
+                    className="meter-fill"
+                    style={{
+                      width: `${
+                        updateStatus === "installing"
+                          ? 100
+                          : (downloadProgress?.percent ?? 15)
+                      }%`,
+                    }}
+                  />
+                </div>
+                <span className="muted-caption">
+                  {updateStatus === "installing"
+                    ? "Installing & restarting…"
+                    : downloadProgress?.percent != null
+                      ? `Downloading… ${downloadProgress.percent}%`
+                      : "Downloading…"}
+                </span>
+              </div>
+            )}
+            {updateStatus === "error" && updateError && (
+              <p className="update-settings-status is-warn">{updateError}</p>
+            )}
+          </div>
+          <div className="update-banner-actions">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={isUpdating}
+              onClick={() => void handleInstallUpdate()}
+            >
+              {updateStatus === "installing"
+                ? "Restarting…"
+                : updateStatus === "downloading"
+                  ? downloadProgress?.percent != null
+                    ? `Downloading ${downloadProgress.percent}%`
+                    : "Downloading…"
+                  : "Install & Restart"}
+            </button>
+            {!isUpdating && (
+              <button
+                type="button"
+                className="btn btn-text btn-sm"
+                onClick={handleDismissUpdate}
+              >
+                Later
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {idleResetNotice && (
         <div className="notice-bar">
@@ -921,6 +1124,28 @@ export function DashboardView({ snapshot, onSnapshot }: DashboardViewProps) {
                     }
                   />
                 </label>
+
+                <div className="update-settings-row">
+                  <div className="update-settings-meta">
+                    <span className="update-settings-title">
+                      App Updates · v{appVersion}
+                    </span>
+                    <span className={`update-settings-status ${updateStatusTone}`}>
+                      {updateStatusLabel}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={isCheckingUpdates || isUpdating}
+                    onClick={() => {
+                      setBannerDismissed(false);
+                      void runUpdateCheck(false);
+                    }}
+                  >
+                    {isCheckingUpdates ? "Checking…" : "Check for Updates"}
+                  </button>
+                </div>
               </div>
             </div>
           </section>

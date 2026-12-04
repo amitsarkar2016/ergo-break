@@ -149,7 +149,7 @@ pub struct AppConfig {
     pub snooze_minutes: u32,
     pub water_goal_glasses: u32,
     pub paused: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub start_minimized: bool,
     /// When true (default), popups stay visible after break countdown reaches 0 until acknowledged.
     #[serde(default = "default_true")]
@@ -194,7 +194,7 @@ impl Default for AppConfig {
             snooze_minutes: 5,
             water_goal_glasses: 8,
             paused: false,
-            start_minimized: false,
+            start_minimized: true,
             require_ack: true,
         }
     }
@@ -1349,5 +1349,12 @@ mod tests {
         // Exit fullscreen -> stops auto-triggered DND
         engine.tick_one_second_with_context("2026-12-02", 0, 12, 0, false);
         assert!(!engine.dnd.active);
+    }
+
+    #[test]
+    fn app_config_defaults_start_minimized_and_require_ack_to_true() {
+        let cfg = AppConfig::default();
+        assert!(cfg.start_minimized);
+        assert!(cfg.require_ack);
     }
 }
