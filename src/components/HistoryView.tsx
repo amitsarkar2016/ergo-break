@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { getHistory } from "../lib/bridge";
 import type { DailyRecord, DailyStats } from "../types";
+import {
+  BellIcon,
+  CalendarIcon,
+  EyeIcon,
+  MoonIcon,
+  PostureIcon,
+  WaterIcon,
+} from "./Icons";
 
 interface HistoryViewProps {
   stats: DailyStats;
@@ -31,6 +39,7 @@ function statsToRecord(stats: DailyStats): DailyRecord {
     blinksCompleted: stats.blinksCompleted,
     postureCompleted: stats.postureCompleted,
     waterGlasses: stats.waterGlasses,
+    customCompleted: stats.customCompleted ?? 0,
     remindersSkipped: stats.remindersSkipped,
     dndSecondsUsed: stats.dndSecondsUsedToday,
   };
@@ -66,6 +75,7 @@ export function HistoryView({ stats, waterGoalGlasses }: HistoryViewProps) {
     stats.blinksCompleted,
     stats.postureCompleted,
     stats.waterGlasses,
+    stats.customCompleted,
     stats.remindersSkipped,
     stats.dndSecondsUsedToday,
   ]);
@@ -76,38 +86,65 @@ export function HistoryView({ stats, waterGoalGlasses }: HistoryViewProps) {
         blinks: acc.blinks + r.blinksCompleted,
         posture: acc.posture + r.postureCompleted,
         water: acc.water + r.waterGlasses,
+        custom: acc.custom + (r.customCompleted ?? 0),
         dndMinutes: acc.dndMinutes + Math.round(r.dndSecondsUsed / 60),
       }),
-      { blinks: 0, posture: 0, water: 0, dndMinutes: 0 },
+      { blinks: 0, posture: 0, water: 0, custom: 0, dndMinutes: 0 },
     );
   }, [records]);
 
   return (
-    <div className="history-view">
+    <div className="tab-stack">
       <section className="history-summary-grid" aria-label="7-day totals">
         <div className="panel history-stat-card">
-          <span className="muted-caption">Eye Breaks (7d)</span>
+          <div className="history-stat-head">
+            <EyeIcon size={16} className="accent-icon" />
+            <span className="muted-caption">Eye Breaks</span>
+          </div>
           <strong className="history-stat-value">{totals.blinks}</strong>
         </div>
+
         <div className="panel history-stat-card">
-          <span className="muted-caption">Posture Stretches (7d)</span>
+          <div className="history-stat-head">
+            <PostureIcon size={16} className="accent-icon" />
+            <span className="muted-caption">Stretches</span>
+          </div>
           <strong className="history-stat-value">{totals.posture}</strong>
         </div>
+
         <div className="panel history-stat-card">
-          <span className="muted-caption">Water Glasses (7d)</span>
+          <div className="history-stat-head">
+            <WaterIcon size={16} className="accent-icon" />
+            <span className="muted-caption">Water Glasses</span>
+          </div>
           <strong className="history-stat-value">{totals.water}</strong>
         </div>
+
         <div className="panel history-stat-card">
-          <span className="muted-caption">DND Time (7d)</span>
+          <div className="history-stat-head">
+            <BellIcon size={16} className="accent-icon" />
+            <span className="muted-caption">Custom Breaks</span>
+          </div>
+          <strong className="history-stat-value">{totals.custom}</strong>
+        </div>
+
+        <div className="panel history-stat-card">
+          <div className="history-stat-head">
+            <MoonIcon size={16} className="warn-icon" />
+            <span className="muted-caption">DND Time</span>
+          </div>
           <strong className="history-stat-value">{totals.dndMinutes}m</strong>
         </div>
       </section>
 
       <section className="panel history-table-card">
         <div className="history-table-head">
-          <div className="section-title">7-Day Habit Breakdown</div>
+          <div className="section-title-icon">
+            <CalendarIcon size={16} />
+            <span>7-Day Habit Breakdown</span>
+          </div>
           <span className="muted-caption">
-            Daily water target: {waterGoalGlasses} glasses
+            Water target: {waterGoalGlasses} / day
           </span>
         </div>
 
@@ -122,11 +159,42 @@ export function HistoryView({ stats, waterGoalGlasses }: HistoryViewProps) {
             <table className="history-table">
               <thead>
                 <tr>
-                  <th>Day</th>
-                  <th className="num-col">Eye Breaks</th>
-                  <th className="num-col">Stretches</th>
-                  <th>Water</th>
-                  <th className="num-col">DND</th>
+                  <th>
+                    <span className="th-icon-label">
+                      <CalendarIcon size={13} />
+                      <span>Day</span>
+                    </span>
+                  </th>
+                  <th className="num-col">
+                    <span className="th-icon-label is-right">
+                      <EyeIcon size={13} />
+                      <span>Eyes</span>
+                    </span>
+                  </th>
+                  <th className="num-col">
+                    <span className="th-icon-label is-right">
+                      <PostureIcon size={13} />
+                      <span>Posture</span>
+                    </span>
+                  </th>
+                  <th>
+                    <span className="th-icon-label">
+                      <WaterIcon size={13} />
+                      <span>Water</span>
+                    </span>
+                  </th>
+                  <th className="num-col">
+                    <span className="th-icon-label is-right">
+                      <BellIcon size={13} />
+                      <span>Custom</span>
+                    </span>
+                  </th>
+                  <th className="num-col">
+                    <span className="th-icon-label is-right">
+                      <MoonIcon size={13} />
+                      <span>DND</span>
+                    </span>
+                  </th>
                   <th className="num-col">Skipped</th>
                 </tr>
               </thead>
@@ -159,6 +227,7 @@ export function HistoryView({ stats, waterGoalGlasses }: HistoryViewProps) {
                           </div>
                         </div>
                       </td>
+                      <td className="num-col">{row.customCompleted ?? 0}</td>
                       <td className="num-col">{dndMins}m</td>
                       <td className="num-col muted-cell">
                         {row.remindersSkipped}

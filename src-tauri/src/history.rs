@@ -17,6 +17,8 @@ pub struct DailyRecord {
     pub blinks_completed: u32,
     pub posture_completed: u32,
     pub water_glasses: u32,
+    #[serde(default)]
+    pub custom_completed: u32,
     pub reminders_skipped: u32,
     pub dnd_seconds_used: u32,
 }
@@ -28,6 +30,7 @@ impl From<&DailyStats> for DailyRecord {
             blinks_completed: stats.blinks_completed,
             posture_completed: stats.posture_completed,
             water_glasses: stats.water_glasses,
+            custom_completed: stats.custom_completed,
             reminders_skipped: stats.reminders_skipped,
             dnd_seconds_used: stats.dnd_seconds_used_today,
         }
@@ -125,6 +128,7 @@ mod tests {
             blinks_completed: blinks,
             posture_completed: posture,
             water_glasses: water,
+            custom_completed: 2,
             reminders_skipped: skipped,
             dnd_seconds_used_today: dnd,
         }
@@ -211,6 +215,7 @@ mod tests {
         assert!(raw.contains("\"blinksCompleted\""));
         assert!(raw.contains("\"postureCompleted\""));
         assert!(raw.contains("\"waterGlasses\""));
+        assert!(raw.contains("\"customCompleted\""));
         assert!(raw.contains("\"remindersSkipped\""));
         assert!(raw.contains("\"dndSecondsUsed\""));
 

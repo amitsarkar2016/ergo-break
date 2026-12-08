@@ -5,7 +5,7 @@ import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updat
 import type { AvailableUpdateInfo, UpdateDownloadProgress } from "../types";
 import { isTauriRuntime } from "./bridge";
 
-export const FALLBACK_APP_VERSION = "0.3.0";
+export const FALLBACK_APP_VERSION = "0.4.0";
 
 export interface UpdateCheckResult {
   available: boolean;
@@ -27,7 +27,7 @@ async function releasePendingUpdate(): Promise<void> {
 }
 
 /**
- * Returns the running application version from Tauri metadata, or "0.3.0" in browser preview.
+ * Returns the running application version from Tauri metadata, or "0.4.0" in browser preview.
  */
 export async function getAppVersion(): Promise<string> {
   if (!isTauriRuntime()) {

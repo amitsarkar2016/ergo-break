@@ -8,6 +8,7 @@ import {
 import { getActiveStepIndex, selectExercise } from "../lib/exercises";
 import { playGentleChime, playPreBreakTick } from "../lib/sound";
 import { formatMmSs, type EngineSnapshot, type ReminderKind } from "../types";
+import { ReminderGlyph } from "./Icons";
 
 interface PopupViewProps {
   snapshot: EngineSnapshot | null;
@@ -17,7 +18,18 @@ const CATEGORY_LABEL: Record<ReminderKind, string> = {
   blink: "Eye Break",
   posture: "Posture Break",
   water: "Hydration",
+  custom: "Custom Break",
 };
+
+function iconForKind(
+  kind: ReminderKind,
+  customIcon?: string | null,
+): string {
+  if (kind === "custom") return customIcon || "bell";
+  if (kind === "blink") return "eye";
+  if (kind === "posture") return "posture";
+  return "water";
+}
 
 export function PopupView({ snapshot }: PopupViewProps) {
   const active = snapshot?.activeBreak ?? null;
@@ -31,7 +43,7 @@ export function PopupView({ snapshot }: PopupViewProps) {
   const [manualStepIdx, setManualStepIdx] = useState<number | null>(null);
 
   const activeBreakKey = active
-    ? `${active.kind}-${active.totalSeconds}-${active.title}`
+    ? `${active.kind}-${active.customId ?? "builtin"}-${active.totalSeconds}-${active.title}`
     : "";
 
   useEffect(() => {
@@ -54,9 +66,15 @@ export function PopupView({ snapshot }: PopupViewProps) {
       lastWarningKeyRef.current = "";
       return;
     }
-    const warnKey = `${pending.kind}-${warningTotalSeconds}`;
-    const soundEnabled = snapshot?.config[pending.kind].soundEnabled ?? true;
-    if (soundEnabled && lastWarningKeyRef.current !== warnKey) {
+    const warnKey = `${pending.kind}-${pending.customId ?? "builtin"}-${warningTotalSeconds}`;
+    const customSound =
+      pending.kind === "custom"
+        ? (snapshot?.config.customReminders.find(
+            (r) => r.id === pending.customId,
+          )?.soundEnabled ?? true)
+        : (snapshot?.config[pending.kind].soundEnabled ?? true);
+
+    if (customSound && lastWarningKeyRef.current !== warnKey) {
       lastWarningKeyRef.current = warnKey;
       playPreBreakTick(soundVolume);
     }
@@ -93,12 +111,20 @@ export function PopupView({ snapshot }: PopupViewProps) {
     const circumference = 2 * Math.PI * radius;
     const strokeDashoffset = circumference * (1 - progress);
 
+    const matchedCustom =
+      pending.kind === "custom" && pending.customId
+        ? snapshot?.config.customReminders.find((r) => r.id === pending.customId)
+        : undefined;
+    const pendingIcon = iconForKind(pending.kind, matchedCustom?.icon);
+    const pendingTitle = pending.title || CATEGORY_LABEL[pending.kind];
+
     return (
       <div className="popup-root popup-corner">
         <div className="popup-card">
           <div className="popup-top">
-            <span className="popup-kicker">
-              Heads Up • {CATEGORY_LABEL[pending.kind]}
+            <span className="popup-kicker-wrap">
+              <ReminderGlyph icon={pendingIcon} size={14} />
+              <span className="popup-kicker">Heads Up · {pendingTitle}</span>
             </span>
           </div>
 
@@ -125,7 +151,7 @@ export function PopupView({ snapshot }: PopupViewProps) {
 
             <div className="popup-copy">
               <h2>
-                {CATEGORY_LABEL[pending.kind]} in {pending.secondsUntilBreak}s
+                {pendingTitle} in {pending.secondsUntilBreak}s
               </h2>
               <p>Finish your current line, or delay by 2 minutes.</p>
             </div>
@@ -177,15 +203,19 @@ export function PopupView({ snapshot }: PopupViewProps) {
       ? Math.min(exercise.steps.length - 1, manualStepIdx)
       : autoStepIdx;
   const currentStep = exercise ? exercise.steps[stepIdx] : null;
+  const activeIcon = iconForKind(active.kind, active.icon);
 
   return (
     <div className={`popup-root ${isCorner ? "popup-corner" : "popup-overlay"}`}>
       <div className={`popup-card ${active.awaitingAck ? "is-awaiting" : ""}`}>
         <div className="popup-top">
-          <span className="popup-kicker">
-            {CATEGORY_LABEL[active.kind]}
-            {exercise && !active.awaitingAck ? ` • ${exercise.name}` : ""}
-            {active.awaitingAck ? " • Waiting for confirmation" : ""}
+          <span className="popup-kicker-wrap">
+            <ReminderGlyph icon={activeIcon} size={15} />
+            <span className="popup-kicker">
+              {active.kind === "custom" ? active.title : CATEGORY_LABEL[active.kind]}
+              {exercise && !active.awaitingAck ? ` · ${exercise.name}` : ""}
+              {active.awaitingAck ? " · Waiting for confirmation" : ""}
+            </span>
           </span>
           <button
             className="popup-close"
@@ -262,7 +292,7 @@ export function PopupView({ snapshot }: PopupViewProps) {
             ) : (
               <>
                 <h2>{active.title}</h2>
-                <p>{active.tip}</p>
+                <p>{active.tip || "Take a calm break and reset your focus."}</p>
               </>
             )}
           </div>

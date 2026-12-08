@@ -4,11 +4,14 @@ A lightweight desktop break & hydration reminder built with **Tauri v2**, **Rust
 
 ## Features
 
-- **Independent Wellness Timers**
+- **Independent Wellness Timers & Custom User Reminders**
   - **Blink & Eyes** (20-20-20 dry-eye relief)
   - **Stand & Back** (posture & stretch break)
   - **Drink Water** (hydration prompt + daily glass counter)
+  - **Custom User Reminders** (create up to 12 custom breaks with custom titles, prompt tips, geometric icons, intervals, break durations, Overlay/Corner popup style, and chime toggles)
   - Automatic collision staggering so multiple popups never fire at the exact same second.
+- **Full-Width Tabbed Sidebar Workspace**
+  - Clean desktop navigation sidebar (`Timers`, `Reminders`, `History`, `Settings`) with fluid multi-column countdown grids, 2x2 bento settings cards, and quick **Pause / Resume** and update status controls.
 - **Time-Capped Do Not Disturb (DND)**
   - Quick presets (`15m`, `30m`, `Max`) and custom duration with an optional note.
   - Hard per-session cap (configurable `5–180m`) and optional daily DND budget so DND never stays on indefinitely.

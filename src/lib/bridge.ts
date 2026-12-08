@@ -7,10 +7,11 @@ import {
 } from "@tauri-apps/plugin-autostart";
 import type {
   AppConfig,
+  BuiltinReminderKind,
+  CustomReminderConfig,
   DailyRecord,
   DndState,
   EngineSnapshot,
-  ReminderKind,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -43,6 +44,7 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
       popupStyle: "corner",
       soundEnabled: true,
     },
+    customReminders: [],
     dnd: {
       maxDurationMinutes: 60,
       defaultDurationMinutes: 25,
@@ -76,6 +78,8 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
     postureSeconds: 45 * 60,
     waterSeconds: 40 * 60,
   },
+  customCountdowns: {},
+  customCompletedToday: {},
   activeBreak: null,
   pendingWarning: null,
   dnd: {
@@ -101,6 +105,7 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
     blinksCompleted: 0,
     postureCompleted: 0,
     waterGlasses: 0,
+    customCompleted: 0,
     remindersSkipped: 0,
     dndSecondsUsedToday: 0,
   },
@@ -108,6 +113,30 @@ const DEFAULT_SNAPSHOT: EngineSnapshot = {
 };
 
 let browserPreviewState: EngineSnapshot = structuredClone(DEFAULT_SNAPSHOT);
+
+function sanitizeCustomReminders(
+  items: CustomReminderConfig[],
+): CustomReminderConfig[] {
+  return items.slice(0, 12).map((item) => ({
+    ...item,
+    title: item.title.trim() || "Custom Break",
+    tip: item.tip.trim(),
+    icon: item.icon.trim() || "bell",
+    intervalMinutes: Math.max(1, Math.min(240, Math.round(item.intervalMinutes || 1))),
+    breakSeconds: Math.max(5, Math.min(900, Math.round(item.breakSeconds || 5))),
+  }));
+}
+
+function syncPreviewCustomCountdowns(config: AppConfig): void {
+  const nextCountdowns: Record<string, number> = {};
+  for (const item of config.customReminders) {
+    const existing = browserPreviewState.customCountdowns[item.id];
+    const maxSecs = item.intervalMinutes * 60;
+    nextCountdowns[item.id] =
+      typeof existing === "number" ? Math.min(existing, maxSecs) : maxSecs;
+  }
+  browserPreviewState.customCountdowns = nextCountdowns;
+}
 
 function buildPreviewHistory(days: number): DailyRecord[] {
   const count = Math.max(1, Math.min(30, days));
@@ -121,6 +150,7 @@ function buildPreviewHistory(days: number): DailyRecord[] {
         blinksCompleted: todayStats.blinksCompleted,
         postureCompleted: todayStats.postureCompleted,
         waterGlasses: todayStats.waterGlasses,
+        customCompleted: todayStats.customCompleted,
         remindersSkipped: todayStats.remindersSkipped,
         dndSecondsUsed: todayStats.dndSecondsUsedToday,
       });
@@ -135,6 +165,7 @@ function buildPreviewHistory(days: number): DailyRecord[] {
       blinksCompleted: Math.max(0, 14 - offset),
       postureCompleted: Math.max(0, 6 - (offset % 3)),
       waterGlasses: Math.max(2, 8 - (offset % 4)),
+      customCompleted: Math.max(0, 3 - (offset % 3)),
       remindersSkipped: offset % 2,
       dndSecondsUsed: (offset % 3) * 15 * 60,
     });
@@ -156,7 +187,12 @@ export async function updateConfig(
   if (isTauriRuntime()) {
     return invoke<EngineSnapshot>("update_config", { config });
   }
-  browserPreviewState.config = structuredClone(config);
+  const normalized: AppConfig = {
+    ...structuredClone(config),
+    customReminders: sanitizeCustomReminders(config.customReminders),
+  };
+  browserPreviewState.config = normalized;
+  syncPreviewCustomCountdowns(normalized);
   return structuredClone(browserPreviewState);
 }
 
@@ -200,11 +236,29 @@ export async function completeBreak(): Promise<EngineSnapshot> {
   }
   const active = browserPreviewState.activeBreak;
   if (active) {
-    if (active.kind === "blink") browserPreviewState.stats.blinksCompleted += 1;
-    if (active.kind === "posture") {
+    if (active.kind === "blink") {
+      browserPreviewState.stats.blinksCompleted += 1;
+      browserPreviewState.countdowns.blinkSeconds =
+        browserPreviewState.config.blink.intervalMinutes * 60;
+    } else if (active.kind === "posture") {
       browserPreviewState.stats.postureCompleted += 1;
+      browserPreviewState.countdowns.postureSeconds =
+        browserPreviewState.config.posture.intervalMinutes * 60;
+    } else if (active.kind === "water") {
+      browserPreviewState.stats.waterGlasses += 1;
+      browserPreviewState.countdowns.waterSeconds =
+        browserPreviewState.config.water.intervalMinutes * 60;
+    } else if (active.kind === "custom" && active.customId) {
+      browserPreviewState.stats.customCompleted += 1;
+      browserPreviewState.customCompletedToday[active.customId] =
+        (browserPreviewState.customCompletedToday[active.customId] ?? 0) + 1;
+      const cfg = browserPreviewState.config.customReminders.find(
+        (r) => r.id === active.customId,
+      );
+      if (cfg) {
+        browserPreviewState.customCountdowns[cfg.id] = cfg.intervalMinutes * 60;
+      }
     }
-    if (active.kind === "water") browserPreviewState.stats.waterGlasses += 1;
   }
   browserPreviewState.activeBreak = null;
   return structuredClone(browserPreviewState);
@@ -240,8 +294,11 @@ export async function delayWarning(minutes = 2): Promise<EngineSnapshot> {
       browserPreviewState.countdowns.blinkSeconds += added;
     } else if (warning.kind === "posture") {
       browserPreviewState.countdowns.postureSeconds += added;
-    } else {
+    } else if (warning.kind === "water") {
       browserPreviewState.countdowns.waterSeconds += added;
+    } else if (warning.kind === "custom" && warning.customId) {
+      browserPreviewState.customCountdowns[warning.customId] =
+        (browserPreviewState.customCountdowns[warning.customId] ?? 0) + added;
     }
     browserPreviewState.pendingWarning = null;
   }
@@ -264,7 +321,7 @@ export async function logWater(): Promise<EngineSnapshot> {
 }
 
 export async function triggerTestBreak(
-  kind: ReminderKind,
+  kind: BuiltinReminderKind,
 ): Promise<EngineSnapshot> {
   if (isTauriRuntime()) {
     return invoke<EngineSnapshot>("trigger_test_break", { kind });
@@ -286,6 +343,35 @@ export async function triggerTestBreak(
           : "Hydration Break",
     subtitle: "Preview mode",
     tip: "Running in browser preview mode.",
+    customId: null,
+    icon: kind === "blink" ? "eye" : kind === "posture" ? "posture" : "water",
+  };
+  return structuredClone(browserPreviewState);
+}
+
+export async function triggerCustomBreak(id: string): Promise<EngineSnapshot> {
+  if (isTauriRuntime()) {
+    return invoke<EngineSnapshot>("trigger_custom_break", { id });
+  }
+  const item = browserPreviewState.config.customReminders.find(
+    (r) => r.id === id,
+  );
+  if (!item) {
+    return structuredClone(browserPreviewState);
+  }
+  browserPreviewState.pendingWarning = null;
+  browserPreviewState.activeBreak = {
+    kind: "custom",
+    popupStyle: item.popupStyle,
+    soundEnabled: item.soundEnabled,
+    remainingSeconds: item.breakSeconds,
+    totalSeconds: item.breakSeconds,
+    awaitingAck: false,
+    title: item.title,
+    subtitle: "Custom reminder",
+    tip: item.tip || "Take a quick mindful pause.",
+    customId: item.id,
+    icon: item.icon,
   };
   return structuredClone(browserPreviewState);
 }

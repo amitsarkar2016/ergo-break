@@ -91,6 +91,14 @@ fn update_tray_tooltip(app: &AppHandle, snapshot: &EngineSnapshot) {
                 ReminderKind::Blink => "Eye break",
                 ReminderKind::Posture => "Posture break",
                 ReminderKind::Water => "Hydration break",
+                ReminderKind::Custom => {
+                    let trimmed = warning.title.trim();
+                    if trimmed.is_empty() {
+                        "Custom break"
+                    } else {
+                        trimmed
+                    }
+                }
             };
             format!("ErgoBreak — {} in {}s", label, warning.seconds_until_break)
         } else if snapshot.config.paused {
@@ -105,15 +113,25 @@ fn update_tray_tooltip(app: &AppHandle, snapshot: &EngineSnapshot) {
                 format_short_time(snapshot.dnd.remaining_seconds)
             )
         } else {
-            let mut next_items = Vec::new();
+            let mut next_items: Vec<(u32, String)> = Vec::new();
             if snapshot.config.blink.enabled {
-                next_items.push((snapshot.countdowns.blink_seconds, "Blink"));
+                next_items.push((snapshot.countdowns.blink_seconds, "Blink".to_string()));
             }
             if snapshot.config.posture.enabled {
-                next_items.push((snapshot.countdowns.posture_seconds, "Stand"));
+                next_items.push((snapshot.countdowns.posture_seconds, "Stand".to_string()));
             }
             if snapshot.config.water.enabled {
-                next_items.push((snapshot.countdowns.water_seconds, "Water"));
+                next_items.push((snapshot.countdowns.water_seconds, "Water".to_string()));
+            }
+            for custom in &snapshot.config.custom_reminders {
+                if custom.enabled {
+                    let secs = snapshot
+                        .custom_countdowns
+                        .get(&custom.id)
+                        .copied()
+                        .unwrap_or(custom.interval_minutes * 60);
+                    next_items.push((secs, custom.title.clone()));
+                }
             }
             next_items.sort_by_key(|(s, _)| *s);
             if let Some((secs, label)) = next_items.first() {
@@ -327,6 +345,22 @@ fn trigger_test_break(
     let (action, snapshot) = {
         let mut engine = runtime.engine.lock().unwrap();
         let action = engine.trigger_now(kind);
+        (action, engine.snapshot(now_unix()))
+    };
+    apply_popup_action(&app, action);
+    emit_and_sync(&app, &snapshot);
+    snapshot
+}
+
+#[tauri::command]
+fn trigger_custom_break(
+    app: AppHandle,
+    runtime: State<AppRuntime>,
+    id: String,
+) -> EngineSnapshot {
+    let (action, snapshot) = {
+        let mut engine = runtime.engine.lock().unwrap();
+        let action = engine.trigger_custom_break(&id);
         (action, engine.snapshot(now_unix()))
     };
     apply_popup_action(&app, action);
@@ -644,6 +678,7 @@ pub fn run() {
             log_water,
             get_history,
             trigger_test_break,
+            trigger_custom_break,
             toggle_pause,
             hide_popup_window,
         ])

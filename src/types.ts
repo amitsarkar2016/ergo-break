@@ -1,8 +1,22 @@
-export type ReminderKind = "blink" | "posture" | "water";
+export type BuiltinReminderKind = "blink" | "posture" | "water";
+
+export type ReminderKind = BuiltinReminderKind | "custom";
 
 export type PopupStyle = "overlay" | "corner";
 
 export interface ReminderConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  breakSeconds: number;
+  popupStyle: PopupStyle;
+  soundEnabled: boolean;
+}
+
+export interface CustomReminderConfig {
+  id: string;
+  title: string;
+  tip: string;
+  icon: string;
   enabled: boolean;
   intervalMinutes: number;
   breakSeconds: number;
@@ -47,12 +61,15 @@ export interface WorkHoursState {
 export interface PendingWarning {
   kind: ReminderKind;
   secondsUntilBreak: number;
+  customId?: string | null;
+  title: string;
 }
 
 export interface AppConfig {
   blink: ReminderConfig;
   posture: ReminderConfig;
   water: ReminderConfig;
+  customReminders: CustomReminderConfig[];
   dnd: DndConfig;
   idle: IdleConfig;
   workHours: WorkHoursConfig;
@@ -75,6 +92,8 @@ export interface ActiveBreak {
   title: string;
   subtitle: string;
   tip: string;
+  customId?: string | null;
+  icon?: string | null;
 }
 
 export interface DndState {
@@ -92,6 +111,7 @@ export interface DailyStats {
   blinksCompleted: number;
   postureCompleted: number;
   waterGlasses: number;
+  customCompleted: number;
   remindersSkipped: number;
   dndSecondsUsedToday: number;
 }
@@ -101,6 +121,7 @@ export interface DailyRecord {
   blinksCompleted: number;
   postureCompleted: number;
   waterGlasses: number;
+  customCompleted: number;
   remindersSkipped: number;
   dndSecondsUsed: number;
 }
@@ -114,6 +135,8 @@ export interface CountdownSet {
 export interface EngineSnapshot {
   config: AppConfig;
   countdowns: CountdownSet;
+  customCountdowns: Record<string, number>;
+  customCompletedToday: Record<string, number>;
   activeBreak: ActiveBreak | null;
   pendingWarning: PendingWarning | null;
   dnd: DndState;

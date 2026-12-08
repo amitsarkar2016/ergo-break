@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -6,6 +8,7 @@ pub enum ReminderKind {
     Blink,
     Posture,
     Water,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,26 @@ fn default_pre_break_warning_seconds() -> u32 {
 
 fn default_sound_volume() -> f32 {
     0.7
+}
+
+fn default_custom_icon() -> String {
+    "bell".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomReminderConfig {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub tip: String,
+    #[serde(default = "default_custom_icon")]
+    pub icon: String,
+    pub enabled: bool,
+    pub interval_minutes: u32,
+    pub break_seconds: u32,
+    pub popup_style: PopupStyle,
+    pub sound_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +158,8 @@ pub struct AppConfig {
     pub blink: ReminderConfig,
     pub posture: ReminderConfig,
     pub water: ReminderConfig,
+    #[serde(default)]
+    pub custom_reminders: Vec<CustomReminderConfig>,
     pub dnd: DndConfig,
     #[serde(default)]
     pub idle: IdleConfig,
@@ -180,6 +205,7 @@ impl Default for AppConfig {
                 popup_style: PopupStyle::Corner,
                 sound_enabled: true,
             },
+            custom_reminders: Vec::new(),
             dnd: DndConfig {
                 max_duration_minutes: 60,
                 default_duration_minutes: 25,
@@ -239,14 +265,53 @@ impl AppConfig {
 
         self.snooze_minutes = self.snooze_minutes.clamp(1, 30);
         self.water_goal_glasses = self.water_goal_glasses.clamp(1, 24);
+
+        self.custom_reminders.truncate(12);
+        let mut seen_ids = HashSet::new();
+        let mut next_fallback_idx = 1usize;
+        for item in &mut self.custom_reminders {
+            let trimmed_id = item.id.trim().to_string();
+            let mut candidate = if trimmed_id.is_empty() {
+                format!("custom-{}", next_fallback_idx)
+            } else {
+                trimmed_id
+            };
+            while !seen_ids.insert(candidate.clone()) {
+                next_fallback_idx += 1;
+                candidate = format!("custom-{}", next_fallback_idx);
+            }
+            item.id = candidate;
+            next_fallback_idx += 1;
+
+            let trimmed_title = item.title.trim();
+            item.title = if trimmed_title.is_empty() {
+                "Custom Break".to_string()
+            } else {
+                trimmed_title.to_string()
+            };
+            item.tip = item.tip.trim().to_string();
+            let trimmed_icon = item.icon.trim();
+            item.icon = if trimmed_icon.is_empty() {
+                default_custom_icon()
+            } else {
+                trimmed_icon.to_string()
+            };
+            item.interval_minutes = item.interval_minutes.clamp(1, 240);
+            item.break_seconds = item.break_seconds.clamp(5, 900);
+        }
     }
 
-    pub fn reminder_config(&self, kind: ReminderKind) -> &ReminderConfig {
+    pub fn reminder_config(&self, kind: ReminderKind) -> Option<&ReminderConfig> {
         match kind {
-            ReminderKind::Blink => &self.blink,
-            ReminderKind::Posture => &self.posture,
-            ReminderKind::Water => &self.water,
+            ReminderKind::Blink => Some(&self.blink),
+            ReminderKind::Posture => Some(&self.posture),
+            ReminderKind::Water => Some(&self.water),
+            ReminderKind::Custom => None,
         }
+    }
+
+    pub fn custom_reminder(&self, id: &str) -> Option<&CustomReminderConfig> {
+        self.custom_reminders.iter().find(|r| r.id == id)
     }
 }
 
@@ -254,6 +319,10 @@ impl AppConfig {
 #[serde(rename_all = "camelCase")]
 pub struct ActiveBreak {
     pub kind: ReminderKind,
+    #[serde(default)]
+    pub custom_id: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub popup_style: PopupStyle,
     pub sound_enabled: bool,
     pub remaining_seconds: u32,
@@ -284,6 +353,8 @@ pub struct DailyStats {
     pub blinks_completed: u32,
     pub posture_completed: u32,
     pub water_glasses: u32,
+    #[serde(default)]
+    pub custom_completed: u32,
     pub reminders_skipped: u32,
     pub dnd_seconds_used_today: u32,
 }
@@ -295,6 +366,7 @@ impl DailyStats {
             blinks_completed: 0,
             posture_completed: 0,
             water_glasses: 0,
+            custom_completed: 0,
             reminders_skipped: 0,
             dnd_seconds_used_today: 0,
         }
@@ -321,6 +393,10 @@ pub struct IdleState {
 #[serde(rename_all = "camelCase")]
 pub struct PendingWarning {
     pub kind: ReminderKind,
+    #[serde(default)]
+    pub custom_id: Option<String>,
+    #[serde(default)]
+    pub title: String,
     pub seconds_until_break: u32,
 }
 
@@ -336,6 +412,10 @@ pub struct WorkHoursState {
 pub struct EngineSnapshot {
     pub config: AppConfig,
     pub countdowns: CountdownSet,
+    #[serde(default)]
+    pub custom_countdowns: HashMap<String, u32>,
+    #[serde(default)]
+    pub custom_completed_today: HashMap<String, u32>,
     pub active_break: Option<ActiveBreak>,
     #[serde(default)]
     pub pending_warning: Option<PendingWarning>,
@@ -357,9 +437,37 @@ pub enum PopupAction {
     Hide,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReminderTarget {
+    Blink,
+    Posture,
+    Water,
+    Custom(String),
+}
+
+impl ReminderTarget {
+    fn kind(&self) -> ReminderKind {
+        match self {
+            ReminderTarget::Blink => ReminderKind::Blink,
+            ReminderTarget::Posture => ReminderKind::Posture,
+            ReminderTarget::Water => ReminderKind::Water,
+            ReminderTarget::Custom(_) => ReminderKind::Custom,
+        }
+    }
+
+    fn custom_id(&self) -> Option<String> {
+        match self {
+            ReminderTarget::Custom(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub struct Engine {
     pub config: AppConfig,
     pub countdowns: CountdownSet,
+    pub custom_countdowns: HashMap<String, u32>,
+    pub custom_completed_today: HashMap<String, u32>,
     pub active_break: Option<ActiveBreak>,
     pub pending_warning: Option<PendingWarning>,
     pub dnd: DndState,
@@ -384,6 +492,8 @@ impl Engine {
         Self {
             config,
             countdowns,
+            custom_countdowns: HashMap::new(),
+            custom_completed_today: HashMap::new(),
             active_break: None,
             pending_warning: None,
             dnd: DndState::default(),
@@ -403,6 +513,8 @@ impl Engine {
         let mut engine = Self {
             config: snapshot.config,
             countdowns: snapshot.countdowns,
+            custom_countdowns: snapshot.custom_countdowns,
+            custom_completed_today: snapshot.custom_completed_today,
             active_break: None, // Never boot straight into a stale popup
             pending_warning: None,
             dnd: snapshot.dnd,
@@ -436,6 +548,8 @@ impl Engine {
         EngineSnapshot {
             config: self.config.clone(),
             countdowns: self.countdowns.clone(),
+            custom_countdowns: self.custom_countdowns.clone(),
+            custom_completed_today: self.custom_completed_today.clone(),
             active_break: self.active_break.clone(),
             pending_warning: self.pending_warning.clone(),
             dnd: self.dnd.clone(),
@@ -450,6 +564,7 @@ impl Engine {
     pub fn roll_day_if_needed(&mut self, today: &str) {
         if self.stats.date != today {
             self.stats = DailyStats::new(today.to_string());
+            self.custom_completed_today.clear();
         }
     }
 
@@ -469,6 +584,23 @@ impl Engine {
             .water_seconds
             .min(self.config.water.interval_minutes * 60)
             .max(1);
+
+        let valid_ids: HashSet<&str> = self
+            .config
+            .custom_reminders
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        self.custom_countdowns
+            .retain(|id, _| valid_ids.contains(id.as_str()));
+        for custom in &self.config.custom_reminders {
+            let max_secs = custom.interval_minutes * 60;
+            let entry = self
+                .custom_countdowns
+                .entry(custom.id.clone())
+                .or_insert(max_secs);
+            *entry = (*entry).min(max_secs).max(1);
+        }
     }
 
     pub fn update_config(&mut self, mut new_config: AppConfig) {
@@ -509,6 +641,52 @@ impl Engine {
                 .is_some_and(|w| w.kind == ReminderKind::Water)
             {
                 self.pending_warning = None;
+            }
+        }
+
+        let old_custom_intervals: HashMap<String, u32> = self
+            .config
+            .custom_reminders
+            .iter()
+            .map(|r| (r.id.clone(), r.interval_minutes * 60))
+            .collect();
+        let new_custom_ids: HashSet<String> = new_config
+            .custom_reminders
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+
+        self.custom_countdowns
+            .retain(|id, _| new_custom_ids.contains(id));
+        self.custom_completed_today
+            .retain(|id, _| new_custom_ids.contains(id));
+
+        if self.pending_warning.as_ref().is_some_and(|w| {
+            w.kind == ReminderKind::Custom
+                && w.custom_id
+                    .as_ref()
+                    .is_none_or(|id| !new_custom_ids.contains(id))
+        }) {
+            self.pending_warning = None;
+        }
+
+        for custom in &new_config.custom_reminders {
+            let new_secs = custom.interval_minutes * 60;
+            match old_custom_intervals.get(&custom.id) {
+                Some(&old_secs) if old_secs == new_secs => {
+                    self.custom_countdowns
+                        .entry(custom.id.clone())
+                        .or_insert(new_secs);
+                }
+                _ => {
+                    self.custom_countdowns.insert(custom.id.clone(), new_secs);
+                    if self.pending_warning.as_ref().is_some_and(|w| {
+                        w.kind == ReminderKind::Custom
+                            && w.custom_id.as_deref() == Some(custom.id.as_str())
+                    }) {
+                        self.pending_warning = None;
+                    }
+                }
             }
         }
 
@@ -573,17 +751,19 @@ impl Engine {
         // Dismiss active popup or pending warning cleanly if user enters DND.
         let popup_action = if let Some(active) = self.active_break.take() {
             self.pending_warning = None;
+            let target = Self::target_from_active(&active);
             if self.config.dnd.catch_up_after_dnd {
-                self.set_countdown(active.kind, 0);
+                self.set_target_countdown(&target, 0);
             } else {
-                self.reset_countdown(active.kind);
+                self.reset_target_countdown(&target);
             }
             PopupAction::Hide
         } else if let Some(warning) = self.pending_warning.take() {
+            let target = Self::target_from_warning(&warning);
             if self.config.dnd.catch_up_after_dnd {
-                self.set_countdown(warning.kind, 0);
+                self.set_target_countdown(&target, 0);
             } else {
-                self.reset_countdown(warning.kind);
+                self.reset_target_countdown(&target);
             }
             PopupAction::Hide
         } else {
@@ -604,19 +784,20 @@ impl Engine {
     }
 
     fn handle_dnd_expiry(&mut self) -> PopupAction {
+        let targets = self.all_targets_dnd_order();
         if self.config.dnd.catch_up_after_dnd {
             // Stagger any overdue reminders so multiple popups never collide on expiry.
             let mut stagger_sec = 3u32;
-            for kind in [ReminderKind::Blink, ReminderKind::Posture, ReminderKind::Water] {
-                if self.config.reminder_config(kind).enabled && self.get_countdown(kind) == 0 {
-                    self.set_countdown(kind, stagger_sec);
+            for target in targets {
+                if self.is_target_enabled(&target) && self.get_target_countdown(&target) == 0 {
+                    self.set_target_countdown(&target, stagger_sec);
                     stagger_sec += 45;
                 }
             }
         } else {
-            for kind in [ReminderKind::Blink, ReminderKind::Posture, ReminderKind::Water] {
-                if self.get_countdown(kind) == 0 {
-                    self.reset_countdown(kind);
+            for target in targets {
+                if self.get_target_countdown(&target) == 0 {
+                    self.reset_target_countdown(&target);
                 }
             }
         }
@@ -673,7 +854,8 @@ impl Engine {
             }
 
             if let Some(warning) = self.pending_warning.take() {
-                self.reset_countdown(warning.kind);
+                let target = Self::target_from_warning(&warning);
+                self.reset_target_countdown(&target);
                 return PopupAction::Hide;
             }
 
@@ -697,8 +879,8 @@ impl Engine {
 
                 if idle_seconds >= reset_threshold && !self.idle_reset_applied {
                     self.idle_reset_applied = true;
-                    self.reset_countdown(ReminderKind::Blink);
-                    self.reset_countdown(ReminderKind::Posture);
+                    self.reset_target_countdown(&ReminderTarget::Blink);
+                    self.reset_target_countdown(&ReminderTarget::Posture);
                     if let Some(warning) = &self.pending_warning {
                         if matches!(warning.kind, ReminderKind::Blink | ReminderKind::Posture) {
                             self.pending_warning = None;
@@ -767,32 +949,34 @@ impl Engine {
                     active.awaiting_ack = true;
                     return PopupAction::None;
                 } else {
-                    let finished_kind = active.kind;
-                    self.active_break = None;
-                    self.record_completion(finished_kind);
-                    self.reset_countdown(finished_kind);
+                    let finished = self.active_break.take().unwrap();
+                    let target = Self::target_from_active(&finished);
+                    self.record_target_completion(&target);
+                    self.reset_target_countdown(&target);
                     return PopupAction::Hide;
                 }
             } else {
                 if !self.config.require_ack {
-                    let finished_kind = active.kind;
-                    self.active_break = None;
-                    self.record_completion(finished_kind);
-                    self.reset_countdown(finished_kind);
+                    let finished = self.active_break.take().unwrap();
+                    let target = Self::target_from_active(&finished);
+                    self.record_target_completion(&target);
+                    self.reset_target_countdown(&target);
                     return PopupAction::Hide;
                 }
                 return PopupAction::None;
             }
         }
 
+        let targets = self.all_targets_tick_order();
+
         // 2. Tick DND countdown if active.
         if self.dnd.active {
             // Tick background timers down toward 0 (overdue) without popping up during DND.
-            for kind in [ReminderKind::Blink, ReminderKind::Posture, ReminderKind::Water] {
-                if self.config.reminder_config(kind).enabled {
-                    let current = self.get_countdown(kind);
+            for target in &targets {
+                if self.is_target_enabled(target) {
+                    let current = self.get_target_countdown(target);
                     if current > 0 {
-                        self.set_countdown(kind, current - 1);
+                        self.set_target_countdown(target, current - 1);
                     }
                 }
             }
@@ -806,65 +990,71 @@ impl Engine {
 
         // 3. Tick active pre-break warning if displayed in the corner.
         if let Some(mut warning) = self.pending_warning.take() {
-            for kind in [ReminderKind::Posture, ReminderKind::Blink, ReminderKind::Water] {
-                if kind == warning.kind || !self.config.reminder_config(kind).enabled {
+            let warn_target = Self::target_from_warning(&warning);
+            for target in &targets {
+                if *target == warn_target || !self.is_target_enabled(target) {
                     continue;
                 }
-                let current = self.get_countdown(kind);
+                let current = self.get_target_countdown(target);
                 if current > 1 {
-                    self.set_countdown(kind, current - 1);
+                    self.set_target_countdown(target, current - 1);
                 } else {
-                    self.set_countdown(kind, 45);
+                    self.set_target_countdown(target, 45);
                 }
             }
 
             if warning.seconds_until_break > 1 {
                 warning.seconds_until_break -= 1;
-                self.set_countdown(warning.kind, warning.seconds_until_break);
+                self.set_target_countdown(&warn_target, warning.seconds_until_break);
                 self.pending_warning = Some(warning);
                 return PopupAction::None;
             } else {
-                self.set_countdown(warning.kind, 0);
-                let style = self.open_break(warning.kind);
-                return PopupAction::Show(style);
+                self.set_target_countdown(&warn_target, 0);
+                if let Some(style) = self.open_target_break(&warn_target) {
+                    return PopupAction::Show(style);
+                }
+                return PopupAction::None;
             }
         }
 
         // 4. Normal mode: tick enabled reminders and trigger at most one break or pre-break warning.
         let warn_secs = self.config.pre_break_warning_seconds;
-        let mut triggered: Option<ReminderKind> = None;
+        let mut triggered: Option<ReminderTarget> = None;
         let mut new_warning: Option<PendingWarning> = None;
 
-        for kind in [ReminderKind::Posture, ReminderKind::Blink, ReminderKind::Water] {
-            if !self.config.reminder_config(kind).enabled {
+        for target in targets {
+            if !self.is_target_enabled(&target) {
                 continue;
             }
-            let current = self.get_countdown(kind);
+            let current = self.get_target_countdown(&target);
             if current > 1 {
                 let next = current - 1;
-                self.set_countdown(kind, next);
+                self.set_target_countdown(&target, next);
                 if warn_secs > 0
                     && next == warn_secs
-                    && self.config.reminder_config(kind).popup_style == PopupStyle::Overlay
+                    && self.target_popup_style(&target) == PopupStyle::Overlay
                     && new_warning.is_none()
                 {
                     new_warning = Some(PendingWarning {
-                        kind,
+                        kind: target.kind(),
+                        custom_id: target.custom_id(),
+                        title: self.target_title(&target),
                         seconds_until_break: warn_secs,
                     });
                 }
             } else if triggered.is_none() {
-                self.set_countdown(kind, 0);
-                triggered = Some(kind);
+                self.set_target_countdown(&target, 0);
+                triggered = Some(target);
             } else {
                 // Stagger collision by 45 seconds so two popups don't collide.
-                self.set_countdown(kind, 45);
+                self.set_target_countdown(&target, 45);
             }
         }
 
-        if let Some(kind) = triggered {
-            let style = self.open_break(kind);
-            return PopupAction::Show(style);
+        if let Some(target) = triggered {
+            if let Some(style) = self.open_target_break(&target) {
+                return PopupAction::Show(style);
+            }
         }
 
         if let Some(warning) = new_warning {
@@ -895,22 +1085,58 @@ impl Engine {
             _ => 2,
         };
         if let Some(warning) = self.pending_warning.take() {
-            self.set_countdown(warning.kind, delay_mins * 60);
+            let target = Self::target_from_warning(&warning);
+            self.set_target_countdown(&target, delay_mins * 60);
             return PopupAction::Hide;
         }
         PopupAction::None
     }
 
     pub fn trigger_now(&mut self, kind: ReminderKind) -> PopupAction {
+        match kind {
+            ReminderKind::Blink => {
+                self.pending_warning = None;
+                self.open_target_break(&ReminderTarget::Blink)
+                    .map(PopupAction::Show)
+                    .unwrap_or(PopupAction::None)
+            }
+            ReminderKind::Posture => {
+                self.pending_warning = None;
+                self.open_target_break(&ReminderTarget::Posture)
+                    .map(PopupAction::Show)
+                    .unwrap_or(PopupAction::None)
+            }
+            ReminderKind::Water => {
+                self.pending_warning = None;
+                self.open_target_break(&ReminderTarget::Water)
+                    .map(PopupAction::Show)
+                    .unwrap_or(PopupAction::None)
+            }
+            ReminderKind::Custom => {
+                if let Some(first_id) = self.config.custom_reminders.first().map(|r| r.id.clone()) {
+                    self.trigger_custom_break(&first_id)
+                } else {
+                    PopupAction::None
+                }
+            }
+        }
+    }
+
+    pub fn trigger_custom_break(&mut self, id: &str) -> PopupAction {
+        if self.config.custom_reminder(id).is_none() {
+            return PopupAction::None;
+        }
         self.pending_warning = None;
-        let style = self.open_break(kind);
-        PopupAction::Show(style)
+        self.open_target_break(&ReminderTarget::Custom(id.to_string()))
+            .map(PopupAction::Show)
+            .unwrap_or(PopupAction::None)
     }
 
     pub fn complete_active_break(&mut self) -> PopupAction {
         if let Some(active) = self.active_break.take() {
-            self.record_completion(active.kind);
-            self.reset_countdown(active.kind);
+            let target = Self::target_from_active(&active);
+            self.record_target_completion(&target);
+            self.reset_target_countdown(&target);
             return PopupAction::Hide;
         }
         PopupAction::None
@@ -919,7 +1145,8 @@ impl Engine {
     pub fn skip_active_break(&mut self) -> PopupAction {
         if let Some(active) = self.active_break.take() {
             self.stats.reminders_skipped += 1;
-            self.reset_countdown(active.kind);
+            let target = Self::target_from_active(&active);
+            self.reset_target_countdown(&target);
             return PopupAction::Hide;
         }
         PopupAction::None
@@ -927,7 +1154,8 @@ impl Engine {
 
     pub fn snooze_active_break(&mut self) -> PopupAction {
         if let Some(active) = self.active_break.take() {
-            self.set_countdown(active.kind, self.config.snooze_minutes * 60);
+            let target = Self::target_from_active(&active);
+            self.set_target_countdown(&target, self.config.snooze_minutes * 60);
             return PopupAction::Hide;
         }
         PopupAction::None
@@ -937,7 +1165,7 @@ impl Engine {
         self.roll_day_if_needed(today);
         self.stats.water_glasses += 1;
         // Also reset water timer so you don't immediately get reminded after drinking.
-        self.reset_countdown(ReminderKind::Water);
+        self.reset_target_countdown(&ReminderTarget::Water);
     }
 
     pub fn toggle_pause(&mut self) -> PopupAction {
@@ -945,32 +1173,159 @@ impl Engine {
         if self.config.paused {
             if let Some(active) = self.active_break.take() {
                 self.pending_warning = None;
-                self.reset_countdown(active.kind);
+                let target = Self::target_from_active(&active);
+                self.reset_target_countdown(&target);
                 return PopupAction::Hide;
             }
             if let Some(warning) = self.pending_warning.take() {
-                self.reset_countdown(warning.kind);
+                let target = Self::target_from_warning(&warning);
+                self.reset_target_countdown(&target);
                 return PopupAction::Hide;
             }
         }
         PopupAction::None
     }
 
-    fn open_break(&mut self, kind: ReminderKind) -> PopupStyle {
-        let cfg = self.config.reminder_config(kind).clone();
-        let (title, subtitle, tip) = self.build_prompt(kind);
-        self.active_break = Some(ActiveBreak {
-            kind,
-            popup_style: cfg.popup_style,
-            sound_enabled: cfg.sound_enabled,
-            remaining_seconds: cfg.break_seconds,
-            total_seconds: cfg.break_seconds,
-            awaiting_ack: false,
-            title,
-            subtitle,
-            tip,
-        });
-        cfg.popup_style
+    fn all_targets_tick_order(&self) -> Vec<ReminderTarget> {
+        let mut targets = vec![
+            ReminderTarget::Posture,
+            ReminderTarget::Blink,
+            ReminderTarget::Water,
+        ];
+        for custom in &self.config.custom_reminders {
+            targets.push(ReminderTarget::Custom(custom.id.clone()));
+        }
+        targets
+    }
+
+    fn all_targets_dnd_order(&self) -> Vec<ReminderTarget> {
+        let mut targets = vec![
+            ReminderTarget::Blink,
+            ReminderTarget::Posture,
+            ReminderTarget::Water,
+        ];
+        for custom in &self.config.custom_reminders {
+            targets.push(ReminderTarget::Custom(custom.id.clone()));
+        }
+        targets
+    }
+
+    fn target_from_active(active: &ActiveBreak) -> ReminderTarget {
+        match active.kind {
+            ReminderKind::Blink => ReminderTarget::Blink,
+            ReminderKind::Posture => ReminderTarget::Posture,
+            ReminderKind::Water => ReminderTarget::Water,
+            ReminderKind::Custom => {
+                ReminderTarget::Custom(active.custom_id.clone().unwrap_or_default())
+            }
+        }
+    }
+
+    fn target_from_warning(warning: &PendingWarning) -> ReminderTarget {
+        match warning.kind {
+            ReminderKind::Blink => ReminderTarget::Blink,
+            ReminderKind::Posture => ReminderTarget::Posture,
+            ReminderKind::Water => ReminderTarget::Water,
+            ReminderKind::Custom => {
+                ReminderTarget::Custom(warning.custom_id.clone().unwrap_or_default())
+            }
+        }
+    }
+
+    fn is_target_enabled(&self, target: &ReminderTarget) -> bool {
+        match target {
+            ReminderTarget::Blink => self.config.blink.enabled,
+            ReminderTarget::Posture => self.config.posture.enabled,
+            ReminderTarget::Water => self.config.water.enabled,
+            ReminderTarget::Custom(id) => self
+                .config
+                .custom_reminder(id)
+                .is_some_and(|c| c.enabled),
+        }
+    }
+
+    fn target_popup_style(&self, target: &ReminderTarget) -> PopupStyle {
+        match target {
+            ReminderTarget::Blink => self.config.blink.popup_style,
+            ReminderTarget::Posture => self.config.posture.popup_style,
+            ReminderTarget::Water => self.config.water.popup_style,
+            ReminderTarget::Custom(id) => self
+                .config
+                .custom_reminder(id)
+                .map(|c| c.popup_style)
+                .unwrap_or(PopupStyle::Overlay),
+        }
+    }
+
+    fn target_interval_seconds(&self, target: &ReminderTarget) -> Option<u32> {
+        match target {
+            ReminderTarget::Blink => Some(self.config.blink.interval_minutes * 60),
+            ReminderTarget::Posture => Some(self.config.posture.interval_minutes * 60),
+            ReminderTarget::Water => Some(self.config.water.interval_minutes * 60),
+            ReminderTarget::Custom(id) => self
+                .config
+                .custom_reminder(id)
+                .map(|c| c.interval_minutes * 60),
+        }
+    }
+
+    fn target_title(&self, target: &ReminderTarget) -> String {
+        match target {
+            ReminderTarget::Blink => "Eye Break".to_string(),
+            ReminderTarget::Posture => "Posture Break".to_string(),
+            ReminderTarget::Water => "Hydration Break".to_string(),
+            ReminderTarget::Custom(id) => self
+                .config
+                .custom_reminder(id)
+                .map(|c| c.title.clone())
+                .unwrap_or_else(|| "Custom Break".to_string()),
+        }
+    }
+
+    fn open_target_break(&mut self, target: &ReminderTarget) -> Option<PopupStyle> {
+        match target {
+            ReminderTarget::Blink | ReminderTarget::Posture | ReminderTarget::Water => {
+                let kind = target.kind();
+                let cfg = self.config.reminder_config(kind)?.clone();
+                let (title, subtitle, tip) = self.build_prompt(kind);
+                self.active_break = Some(ActiveBreak {
+                    kind,
+                    custom_id: None,
+                    icon: None,
+                    popup_style: cfg.popup_style,
+                    sound_enabled: cfg.sound_enabled,
+                    remaining_seconds: cfg.break_seconds,
+                    total_seconds: cfg.break_seconds,
+                    awaiting_ack: false,
+                    title,
+                    subtitle,
+                    tip,
+                });
+                Some(cfg.popup_style)
+            }
+            ReminderTarget::Custom(id) => {
+                let cfg = self.config.custom_reminder(id)?.clone();
+                let tip = if cfg.tip.trim().is_empty() {
+                    "Take a mindful moment for your custom break.".to_string()
+                } else {
+                    cfg.tip.clone()
+                };
+                self.active_break = Some(ActiveBreak {
+                    kind: ReminderKind::Custom,
+                    custom_id: Some(cfg.id.clone()),
+                    icon: Some(cfg.icon.clone()),
+                    popup_style: cfg.popup_style,
+                    sound_enabled: cfg.sound_enabled,
+                    remaining_seconds: cfg.break_seconds,
+                    total_seconds: cfg.break_seconds,
+                    awaiting_ack: false,
+                    title: cfg.title,
+                    subtitle: "Custom Reminder".to_string(),
+                    tip,
+                });
+                Some(cfg.popup_style)
+            }
+        }
     }
 
     fn build_prompt(&mut self, kind: ReminderKind) -> (String, String, String) {
@@ -1011,36 +1366,54 @@ impl Engine {
                     tips[self.tip_cursor % tips.len()].to_string(),
                 )
             }
+            ReminderKind::Custom => (
+                "Custom Break".to_string(),
+                "Custom Reminder".to_string(),
+                "Take a mindful moment for your custom break.".to_string(),
+            ),
         }
     }
 
-    fn record_completion(&mut self, kind: ReminderKind) {
-        match kind {
-            ReminderKind::Blink => self.stats.blinks_completed += 1,
-            ReminderKind::Posture => self.stats.posture_completed += 1,
-            ReminderKind::Water => self.stats.water_glasses += 1,
+    fn record_target_completion(&mut self, target: &ReminderTarget) {
+        match target {
+            ReminderTarget::Blink => self.stats.blinks_completed += 1,
+            ReminderTarget::Posture => self.stats.posture_completed += 1,
+            ReminderTarget::Water => self.stats.water_glasses += 1,
+            ReminderTarget::Custom(id) => {
+                self.stats.custom_completed += 1;
+                if !id.is_empty() {
+                    *self.custom_completed_today.entry(id.clone()).or_insert(0) += 1;
+                }
+            }
         }
     }
 
-    fn get_countdown(&self, kind: ReminderKind) -> u32 {
-        match kind {
-            ReminderKind::Blink => self.countdowns.blink_seconds,
-            ReminderKind::Posture => self.countdowns.posture_seconds,
-            ReminderKind::Water => self.countdowns.water_seconds,
+    fn get_target_countdown(&self, target: &ReminderTarget) -> u32 {
+        match target {
+            ReminderTarget::Blink => self.countdowns.blink_seconds,
+            ReminderTarget::Posture => self.countdowns.posture_seconds,
+            ReminderTarget::Water => self.countdowns.water_seconds,
+            ReminderTarget::Custom(id) => self.custom_countdowns.get(id).copied().unwrap_or(0),
         }
     }
 
-    fn set_countdown(&mut self, kind: ReminderKind, seconds: u32) {
-        match kind {
-            ReminderKind::Blink => self.countdowns.blink_seconds = seconds,
-            ReminderKind::Posture => self.countdowns.posture_seconds = seconds,
-            ReminderKind::Water => self.countdowns.water_seconds = seconds,
+    fn set_target_countdown(&mut self, target: &ReminderTarget, seconds: u32) {
+        match target {
+            ReminderTarget::Blink => self.countdowns.blink_seconds = seconds,
+            ReminderTarget::Posture => self.countdowns.posture_seconds = seconds,
+            ReminderTarget::Water => self.countdowns.water_seconds = seconds,
+            ReminderTarget::Custom(id) => {
+                if self.config.custom_reminder(id).is_some() {
+                    self.custom_countdowns.insert(id.clone(), seconds);
+                }
+            }
         }
     }
 
-    fn reset_countdown(&mut self, kind: ReminderKind) {
-        let secs = self.config.reminder_config(kind).interval_minutes * 60;
-        self.set_countdown(kind, secs);
+    fn reset_target_countdown(&mut self, target: &ReminderTarget) {
+        if let Some(secs) = self.target_interval_seconds(target) {
+            self.set_target_countdown(target, secs);
+        }
     }
 }
 
@@ -1356,5 +1729,203 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.start_minimized);
         assert!(cfg.require_ack);
+    }
+
+    fn make_custom(id: &str, title: &str, interval_min: u32, break_sec: u32, style: PopupStyle) -> CustomReminderConfig {
+        CustomReminderConfig {
+            id: id.to_string(),
+            title: title.to_string(),
+            tip: "Stretch wrists gently".to_string(),
+            icon: "stretch".to_string(),
+            enabled: true,
+            interval_minutes: interval_min,
+            break_seconds: break_sec,
+            popup_style: style,
+            sound_enabled: true,
+        }
+    }
+
+    #[test]
+    fn custom_reminder_sanitization_clamps_and_caps_at_12() {
+        let mut cfg = AppConfig::default();
+        for i in 0..15 {
+            cfg.custom_reminders.push(CustomReminderConfig {
+                id: format!("c-{}", i),
+                title: if i == 0 { "   ".to_string() } else { format!("  Break {}  ", i) },
+                tip: "  tip  ".to_string(),
+                icon: if i == 0 { " ".to_string() } else { "heart".to_string() },
+                enabled: true,
+                interval_minutes: if i == 0 { 0 } else { 999 },
+                break_seconds: if i == 0 { 1 } else { 5000 },
+                popup_style: PopupStyle::Overlay,
+                sound_enabled: true,
+            });
+        }
+        cfg.sanitize();
+
+        assert_eq!(cfg.custom_reminders.len(), 12);
+        assert_eq!(cfg.custom_reminders[0].title, "Custom Break");
+        assert_eq!(cfg.custom_reminders[0].icon, "bell");
+        assert_eq!(cfg.custom_reminders[0].tip, "tip");
+        assert_eq!(cfg.custom_reminders[0].interval_minutes, 1);
+        assert_eq!(cfg.custom_reminders[0].break_seconds, 5);
+        assert_eq!(cfg.custom_reminders[1].title, "Break 1");
+        assert_eq!(cfg.custom_reminders[1].interval_minutes, 240);
+        assert_eq!(cfg.custom_reminders[1].break_seconds, 900);
+    }
+
+    #[test]
+    fn custom_reminder_countdown_completion_and_day_rollover() {
+        let mut engine = Engine::new("2026-12-08".to_string());
+        let mut cfg = engine.config.clone();
+        cfg.blink.enabled = false;
+        cfg.posture.enabled = false;
+        cfg.water.enabled = false;
+        cfg.pre_break_warning_seconds = 0;
+        cfg.custom_reminders.push(make_custom("wrists", "Wrist Stretch", 15, 20, PopupStyle::Corner));
+        engine.update_config(cfg);
+
+        assert_eq!(engine.custom_countdowns.get("wrists"), Some(&(15 * 60)));
+
+        // Fast-forward countdown to 1 second remaining
+        engine.custom_countdowns.insert("wrists".to_string(), 1);
+        let act = engine.tick_one_second("2026-12-08");
+        assert_eq!(act, PopupAction::Show(PopupStyle::Corner));
+
+        let active = engine.active_break.as_ref().expect("custom break active");
+        assert_eq!(active.kind, ReminderKind::Custom);
+        assert_eq!(active.custom_id.as_deref(), Some("wrists"));
+        assert_eq!(active.icon.as_deref(), Some("stretch"));
+        assert_eq!(active.title, "Wrist Stretch");
+
+        assert_eq!(engine.complete_active_break(), PopupAction::Hide);
+        assert_eq!(engine.stats.custom_completed, 1);
+        assert_eq!(engine.custom_completed_today.get("wrists"), Some(&1));
+        assert_eq!(engine.custom_countdowns.get("wrists"), Some(&(15 * 60)));
+
+        // Day rollover clears daily stats and custom_completed_today
+        engine.tick_one_second("2026-12-09");
+        assert_eq!(engine.stats.custom_completed, 0);
+        assert!(engine.custom_completed_today.is_empty());
+    }
+
+    #[test]
+    fn custom_reminder_warning_delay_and_skip_snooze() {
+        let mut engine = Engine::new("2026-12-08".to_string());
+        let mut cfg = engine.config.clone();
+        cfg.blink.enabled = false;
+        cfg.posture.enabled = false;
+        cfg.water.enabled = false;
+        cfg.pre_break_warning_seconds = 10;
+        cfg.snooze_minutes = 5;
+        cfg.custom_reminders.push(make_custom("neck", "Neck Roll", 30, 15, PopupStyle::Overlay));
+        engine.update_config(cfg);
+
+        engine.custom_countdowns.insert("neck".to_string(), 11);
+        let warn_act = engine.tick_one_second("2026-12-08");
+        assert_eq!(warn_act, PopupAction::Show(PopupStyle::Corner));
+        let warn = engine.pending_warning.as_ref().expect("custom warning active");
+        assert_eq!(warn.kind, ReminderKind::Custom);
+        assert_eq!(warn.custom_id.as_deref(), Some("neck"));
+        assert_eq!(warn.title, "Neck Roll");
+        assert_eq!(warn.seconds_until_break, 10);
+
+        // Delay warning by 3 minutes
+        assert_eq!(engine.delay_warning(Some(3)), PopupAction::Hide);
+        assert!(engine.pending_warning.is_none());
+        assert_eq!(engine.custom_countdowns.get("neck"), Some(&180));
+
+        // Let warning run to 0 -> opens Overlay break
+        engine.custom_countdowns.insert("neck".to_string(), 11);
+        assert_eq!(engine.tick_one_second("2026-12-08"), PopupAction::Show(PopupStyle::Corner));
+        for _ in 0..9 {
+            assert_eq!(engine.tick_one_second("2026-12-08"), PopupAction::None);
+        }
+        assert_eq!(engine.tick_one_second("2026-12-08"), PopupAction::Show(PopupStyle::Overlay));
+        assert_eq!(engine.active_break.as_ref().unwrap().custom_id.as_deref(), Some("neck"));
+
+        // Snooze sets countdown to snooze_minutes * 60
+        assert_eq!(engine.snooze_active_break(), PopupAction::Hide);
+        assert_eq!(engine.custom_countdowns.get("neck"), Some(&(5 * 60)));
+
+        // Trigger and skip increments reminders_skipped and resets countdown
+        assert_eq!(engine.trigger_custom_break("neck"), PopupAction::Show(PopupStyle::Overlay));
+        assert_eq!(engine.skip_active_break(), PopupAction::Hide);
+        assert_eq!(engine.stats.reminders_skipped, 1);
+        assert_eq!(engine.custom_countdowns.get("neck"), Some(&(30 * 60)));
+    }
+
+    #[test]
+    fn custom_reminder_deletion_and_edit_syncs_countdowns_and_warnings() {
+        let mut engine = Engine::new("2026-12-08".to_string());
+        let mut cfg = engine.config.clone();
+        cfg.blink.enabled = false;
+        cfg.posture.enabled = false;
+        cfg.water.enabled = false;
+        cfg.pre_break_warning_seconds = 10;
+        cfg.custom_reminders.push(make_custom("a", "Break A", 10, 15, PopupStyle::Overlay));
+        cfg.custom_reminders.push(make_custom("b", "Break B", 20, 15, PopupStyle::Corner));
+        engine.update_config(cfg.clone());
+
+        // Complete "a" once and trigger warning on "a"
+        assert_eq!(engine.trigger_custom_break("a"), PopupAction::Show(PopupStyle::Overlay));
+        assert_eq!(engine.complete_active_break(), PopupAction::Hide);
+        assert_eq!(engine.custom_completed_today.get("a"), Some(&1));
+
+        engine.custom_countdowns.insert("a".to_string(), 11);
+        engine.custom_countdowns.insert("b".to_string(), 500);
+        assert_eq!(engine.tick_one_second("2026-12-08"), PopupAction::Show(PopupStyle::Corner));
+        assert_eq!(engine.pending_warning.as_ref().unwrap().custom_id.as_deref(), Some("a"));
+
+        // Edit "b" without changing interval -> countdown for "b" stays 499; delete "a" -> cleaned up
+        cfg.custom_reminders.retain(|r| r.id != "a");
+        cfg.custom_reminders[0].title = "Break B Renamed".to_string();
+        engine.update_config(cfg);
+
+        assert!(!engine.custom_countdowns.contains_key("a"));
+        assert!(!engine.custom_completed_today.contains_key("a"));
+        assert!(engine.pending_warning.is_none());
+        assert_eq!(engine.custom_countdowns.get("b"), Some(&499));
+        // Total daily custom_completed stat still reflects completed work today
+        assert_eq!(engine.stats.custom_completed, 1);
+    }
+
+    #[test]
+    fn custom_reminder_dnd_catchup_and_collision_staggering() {
+        let mut engine = Engine::new("2026-12-08".to_string());
+        let mut cfg = engine.config.clone();
+        cfg.custom_reminders.push(make_custom("deep", "Breathe", 10, 20, PopupStyle::Corner));
+        engine.update_config(cfg);
+
+        engine.countdowns.blink_seconds = 5;
+        engine.countdowns.posture_seconds = 500;
+        engine.countdowns.water_seconds = 500;
+        engine.custom_countdowns.insert("deep".to_string(), 4);
+
+        engine.start_dnd(1, None);
+        engine.dnd.remaining_seconds = 6;
+        for _ in 0..6 {
+            assert_eq!(engine.tick_one_second("2026-12-08"), PopupAction::None);
+        }
+        assert!(!engine.dnd.active);
+        assert_eq!(engine.countdowns.blink_seconds, 3);
+        assert_eq!(engine.custom_countdowns.get("deep"), Some(&48));
+
+        // Collision staggering when built-in and custom reach 0 together
+        engine.countdowns.blink_seconds = 1;
+        engine.countdowns.posture_seconds = 500;
+        engine.countdowns.water_seconds = 500;
+        engine.custom_countdowns.insert("deep".to_string(), 1);
+        let act = engine.tick_one_second("2026-12-08");
+        assert_eq!(act, PopupAction::Show(PopupStyle::Overlay));
+        assert_eq!(engine.active_break.as_ref().unwrap().kind, ReminderKind::Blink);
+        assert_eq!(engine.custom_countdowns.get("deep"), Some(&45));
+    }
+
+    #[test]
+    fn trigger_custom_break_handles_unknown_id_safely() {
+        let mut engine = Engine::new("2026-12-08".to_string());
+        assert_eq!(engine.trigger_custom_break("missing"), PopupAction::None);
+        assert!(engine.active_break.is_none());
     }
 }
